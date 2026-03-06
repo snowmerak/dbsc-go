@@ -1,0 +1,255 @@
+package sqlite
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"time"
+
+	_ "modernc.org/sqlite"
+
+	"github.com/snowmerak/dbsc-go/lib/session"
+)
+
+const createTableSQL = `
+CREATE TABLE IF NOT EXISTS sessions (
+	id         TEXT PRIMARY KEY,
+	user_id    TEXT NOT NULL,
+	state      TEXT NOT NULL DEFAULT 'active',
+	public_key TEXT,
+	algorithm  TEXT,
+	challenge  TEXT,
+	expires_at DATETIME,
+	created_at DATETIME NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
+`
+
+// Store is a SQLite-backed session store using modernc.org/sqlite.
+type Store struct {
+	db *sql.DB
+}
+
+// New creates a new SQLite session Store.
+// The dsn is a SQLite connection string (e.g., "file:sessions.db" or ":memory:").
+// It automatically creates the sessions table if it does not exist.
+func New(dsn string) (*Store, error) {
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite session: open: %w", err)
+	}
+
+	if _, err := db.Exec(createTableSQL); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("sqlite session: migrate: %w", err)
+	}
+
+	return &Store{db: db}, nil
+}
+
+// Close closes the underlying database connection.
+func (s *Store) Close() error {
+	return s.db.Close()
+}
+
+// Create persists a new session.
+func (s *Store) Create(ctx context.Context, sess *session.Session) error {
+	publicKey := nullableJSON(sess.PublicKey)
+
+	var expiresAt *string
+	if sess.ExpiresAt != nil {
+		t := sess.ExpiresAt.UTC().Format(time.RFC3339)
+		expiresAt = &t
+	}
+
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO sessions (id, user_id, state, public_key, algorithm, challenge, expires_at, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		sess.ID, sess.UserID, string(sess.State),
+		publicKey, sess.Algorithm, sess.Challenge,
+		expiresAt, sess.CreatedAt.UTC().Format(time.RFC3339),
+	)
+	if err != nil {
+		return fmt.Errorf("sqlite session create: %w", err)
+	}
+	return nil
+}
+
+// Get retrieves a session by ID.
+func (s *Store) Get(ctx context.Context, sessionID string) (*session.Session, error) {
+	row := s.db.QueryRowContext(ctx,
+		`SELECT id, user_id, state, public_key, algorithm, challenge, expires_at, created_at
+		 FROM sessions WHERE id = ?`, sessionID)
+
+	sess, err := scanSession(row)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return nil, session.ErrSessionNotFound
+		}
+		return nil, fmt.Errorf("sqlite session get: %w", err)
+	}
+
+	if sess.ExpiresAt != nil && time.Now().After(*sess.ExpiresAt) {
+		_ = s.Delete(ctx, sessionID)
+		return nil, session.ErrSessionNotFound
+	}
+
+	return sess, nil
+}
+
+// GetByUserID retrieves all non-expired sessions belonging to a user.
+func (s *Store) GetByUserID(ctx context.Context, userID string) ([]*session.Session, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, user_id, state, public_key, algorithm, challenge, expires_at, created_at
+		 FROM sessions WHERE user_id = ?`, userID)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite session getByUser: %w", err)
+	}
+	defer rows.Close()
+
+	now := time.Now()
+	var sessions []*session.Session
+	var expiredIDs []string
+
+	for rows.Next() {
+		sess, err := scanSessionRows(rows)
+		if err != nil {
+			return nil, fmt.Errorf("sqlite session getByUser: scan: %w", err)
+		}
+		if sess.ExpiresAt != nil && now.After(*sess.ExpiresAt) {
+			expiredIDs = append(expiredIDs, sess.ID)
+			continue
+		}
+		sessions = append(sessions, sess)
+	}
+
+	// Clean up expired sessions.
+	for _, id := range expiredIDs {
+		_ = s.Delete(ctx, id)
+	}
+
+	return sessions, rows.Err()
+}
+
+// Update updates an existing session.
+func (s *Store) Update(ctx context.Context, sess *session.Session) error {
+	publicKey := nullableJSON(sess.PublicKey)
+
+	var expiresAt *string
+	if sess.ExpiresAt != nil {
+		t := sess.ExpiresAt.UTC().Format(time.RFC3339)
+		expiresAt = &t
+	}
+
+	result, err := s.db.ExecContext(ctx,
+		`UPDATE sessions SET user_id=?, state=?, public_key=?, algorithm=?, challenge=?, expires_at=?
+		 WHERE id=?`,
+		sess.UserID, string(sess.State),
+		publicKey, sess.Algorithm, sess.Challenge,
+		expiresAt, sess.ID,
+	)
+	if err != nil {
+		return fmt.Errorf("sqlite session update: %w", err)
+	}
+
+	n, _ := result.RowsAffected()
+	if n == 0 {
+		return session.ErrSessionNotFound
+	}
+	return nil
+}
+
+// Delete removes a session by ID.
+func (s *Store) Delete(ctx context.Context, sessionID string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE id=?`, sessionID)
+	if err != nil {
+		return fmt.Errorf("sqlite session delete: %w", err)
+	}
+	return nil
+}
+
+// DeleteByUserID removes all sessions belonging to a user.
+func (s *Store) DeleteByUserID(ctx context.Context, userID string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE user_id=?`, userID)
+	if err != nil {
+		return fmt.Errorf("sqlite session deleteByUser: %w", err)
+	}
+	return nil
+}
+
+// --- Helpers ---
+
+func nullableJSON(data json.RawMessage) *string {
+	if len(data) == 0 {
+		return nil
+	}
+	s := string(data)
+	return &s
+}
+
+type scannable interface {
+	Scan(dest ...any) error
+}
+
+func scanSession(row *sql.Row) (*session.Session, error) {
+	var sess session.Session
+	var state string
+	var publicKey, algorithm, challenge, expiresAt, createdAt *string
+
+	err := row.Scan(&sess.ID, &sess.UserID, &state,
+		&publicKey, &algorithm, &challenge, &expiresAt, &createdAt)
+	if err != nil {
+		return nil, err
+	}
+
+	return populateSession(&sess, state, publicKey, algorithm, challenge, expiresAt, createdAt)
+}
+
+func scanSessionRows(rows *sql.Rows) (*session.Session, error) {
+	var sess session.Session
+	var state string
+	var publicKey, algorithm, challenge, expiresAt, createdAt *string
+
+	err := rows.Scan(&sess.ID, &sess.UserID, &state,
+		&publicKey, &algorithm, &challenge, &expiresAt, &createdAt)
+	if err != nil {
+		return nil, err
+	}
+
+	return populateSession(&sess, state, publicKey, algorithm, challenge, expiresAt, createdAt)
+}
+
+func populateSession(sess *session.Session, state string,
+	publicKey, algorithm, challenge, expiresAt, createdAt *string) (*session.Session, error) {
+
+	sess.State = session.State(state)
+
+	if publicKey != nil {
+		sess.PublicKey = json.RawMessage(*publicKey)
+	}
+	if algorithm != nil {
+		sess.Algorithm = *algorithm
+	}
+	if challenge != nil {
+		sess.Challenge = *challenge
+	}
+	if expiresAt != nil {
+		t, err := time.Parse(time.RFC3339, *expiresAt)
+		if err != nil {
+			return nil, fmt.Errorf("parse expires_at: %w", err)
+		}
+		sess.ExpiresAt = &t
+	}
+	if createdAt != nil {
+		t, err := time.Parse(time.RFC3339, *createdAt)
+		if err != nil {
+			return nil, fmt.Errorf("parse created_at: %w", err)
+		}
+		sess.CreatedAt = t
+	}
+
+	return sess, nil
+}

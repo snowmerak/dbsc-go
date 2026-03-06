@@ -1,0 +1,222 @@
+package redis
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"time"
+
+	"github.com/redis/rueidis"
+	"github.com/snowmerak/dbsc-go/lib/session"
+)
+
+// Option configures the Redis session store.
+type Option func(*options)
+
+type options struct {
+	prefix string
+}
+
+// WithPrefix sets a key prefix for all Redis keys.
+func WithPrefix(prefix string) Option {
+	return func(o *options) {
+		o.prefix = prefix
+	}
+}
+
+// Store is a Redis-backed session store using rueidis.
+type Store struct {
+	client rueidis.Client
+	opts   options
+}
+
+// New creates a new Redis session Store.
+func New(client rueidis.Client, opts ...Option) *Store {
+	s := &Store{client: client}
+	for _, opt := range opts {
+		opt(&s.opts)
+	}
+	return s
+}
+
+func (s *Store) sessionKey(id string) string {
+	prefix := s.opts.prefix
+	if prefix == "" {
+		prefix = "dbsc"
+	}
+	return prefix + ":session:" + id
+}
+
+func (s *Store) userKey(userID string) string {
+	prefix := s.opts.prefix
+	if prefix == "" {
+		prefix = "dbsc"
+	}
+	return prefix + ":user:" + userID
+}
+
+// Create persists a new session to Redis.
+func (s *Store) Create(ctx context.Context, sess *session.Session) error {
+	data, err := json.Marshal(sess)
+	if err != nil {
+		return fmt.Errorf("redis session create: marshal: %w", err)
+	}
+
+	key := s.sessionKey(sess.ID)
+
+	cmds := make([]rueidis.Completed, 0, 3)
+
+	if sess.ExpiresAt != nil {
+		ttl := time.Until(*sess.ExpiresAt)
+		if ttl <= 0 {
+			ttl = time.Second
+		}
+		cmds = append(cmds, s.client.B().Set().Key(key).Value(string(data)).Ex(ttl).Build())
+	} else {
+		cmds = append(cmds, s.client.B().Set().Key(key).Value(string(data)).Build())
+	}
+
+	cmds = append(cmds, s.client.B().Sadd().Key(s.userKey(sess.UserID)).Member(sess.ID).Build())
+
+	for _, resp := range s.client.DoMulti(ctx, cmds...) {
+		if err := resp.Error(); err != nil {
+			return fmt.Errorf("redis session create: %w", err)
+		}
+	}
+
+	return nil
+}
+
+// Get retrieves a session by ID from Redis.
+func (s *Store) Get(ctx context.Context, sessionID string) (*session.Session, error) {
+	resp := s.client.Do(ctx, s.client.B().Get().Key(s.sessionKey(sessionID)).Build())
+	if err := resp.Error(); err != nil {
+		if rueidis.IsRedisNil(err) {
+			return nil, session.ErrSessionNotFound
+		}
+		return nil, fmt.Errorf("redis session get: %w", err)
+	}
+
+	data, err := resp.AsBytes()
+	if err != nil {
+		return nil, fmt.Errorf("redis session get: bytes: %w", err)
+	}
+
+	var sess session.Session
+	if err := json.Unmarshal(data, &sess); err != nil {
+		return nil, fmt.Errorf("redis session get: unmarshal: %w", err)
+	}
+
+	return &sess, nil
+}
+
+// GetByUserID retrieves all sessions belonging to a user.
+func (s *Store) GetByUserID(ctx context.Context, userID string) ([]*session.Session, error) {
+	ids, err := s.client.Do(ctx, s.client.B().Smembers().Key(s.userKey(userID)).Build()).AsStrSlice()
+	if err != nil {
+		if rueidis.IsRedisNil(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("redis session getByUser: %w", err)
+	}
+
+	var sessions []*session.Session
+	for _, id := range ids {
+		sess, err := s.Get(ctx, id)
+		if err != nil {
+			if err == session.ErrSessionNotFound {
+				// Session expired, clean up the set.
+				s.client.Do(ctx, s.client.B().Srem().Key(s.userKey(userID)).Member(id).Build())
+				continue
+			}
+			return nil, err
+		}
+		sessions = append(sessions, sess)
+	}
+
+	return sessions, nil
+}
+
+// Update updates an existing session in Redis.
+func (s *Store) Update(ctx context.Context, sess *session.Session) error {
+	key := s.sessionKey(sess.ID)
+
+	// Check existence.
+	exists, err := s.client.Do(ctx, s.client.B().Exists().Key(key).Build()).AsBool()
+	if err != nil {
+		return fmt.Errorf("redis session update: exists: %w", err)
+	}
+	if !exists {
+		return session.ErrSessionNotFound
+	}
+
+	data, err := json.Marshal(sess)
+	if err != nil {
+		return fmt.Errorf("redis session update: marshal: %w", err)
+	}
+
+	if sess.ExpiresAt != nil {
+		ttl := time.Until(*sess.ExpiresAt)
+		if ttl <= 0 {
+			ttl = time.Second
+		}
+		err = s.client.Do(ctx, s.client.B().Set().Key(key).Value(string(data)).Ex(ttl).Build()).Error()
+	} else {
+		err = s.client.Do(ctx, s.client.B().Set().Key(key).Value(string(data)).Build()).Error()
+	}
+	if err != nil {
+		return fmt.Errorf("redis session update: %w", err)
+	}
+
+	return nil
+}
+
+// Delete removes a session by ID from Redis.
+func (s *Store) Delete(ctx context.Context, sessionID string) error {
+	// Get session first to find userID for cleanup.
+	sess, err := s.Get(ctx, sessionID)
+	if err != nil {
+		if err == session.ErrSessionNotFound {
+			return nil
+		}
+		return err
+	}
+
+	cmds := []rueidis.Completed{
+		s.client.B().Del().Key(s.sessionKey(sessionID)).Build(),
+		s.client.B().Srem().Key(s.userKey(sess.UserID)).Member(sessionID).Build(),
+	}
+
+	for _, resp := range s.client.DoMulti(ctx, cmds...) {
+		if err := resp.Error(); err != nil {
+			return fmt.Errorf("redis session delete: %w", err)
+		}
+	}
+
+	return nil
+}
+
+// DeleteByUserID removes all sessions belonging to a user.
+func (s *Store) DeleteByUserID(ctx context.Context, userID string) error {
+	ids, err := s.client.Do(ctx, s.client.B().Smembers().Key(s.userKey(userID)).Build()).AsStrSlice()
+	if err != nil {
+		if rueidis.IsRedisNil(err) {
+			return nil
+		}
+		return fmt.Errorf("redis session deleteByUser: %w", err)
+	}
+
+	cmds := make([]rueidis.Completed, 0, len(ids)+1)
+	for _, id := range ids {
+		cmds = append(cmds, s.client.B().Del().Key(s.sessionKey(id)).Build())
+	}
+	cmds = append(cmds, s.client.B().Del().Key(s.userKey(userID)).Build())
+
+	for _, resp := range s.client.DoMulti(ctx, cmds...) {
+		if err := resp.Error(); err != nil {
+			return fmt.Errorf("redis session deleteByUser: %w", err)
+		}
+	}
+
+	return nil
+}

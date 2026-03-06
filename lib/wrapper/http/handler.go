@@ -9,23 +9,34 @@ import (
 	"github.com/snowmerak/dbsc-go/lib/protocol"
 )
 
+// IdentifyFunc extracts the user ID from an HTTP request.
+// Implementations may read from cookies, Authorization header, session tokens, etc.
+type IdentifyFunc func(r *http.Request) (userID string, err error)
+
 // RegistrationFunc is a callback that processes a DBSC registration request.
-// It receives the parsed JWT proof and its signature, and returns
-// session instructions and an optional challenge for subsequent refreshes.
-type RegistrationFunc func(ctx context.Context, proof *protocol.ProofJWT, signature string) (*protocol.SessionInstruction, *protocol.Challenge, error)
+// It receives the user ID (from IdentifyFunc), the parsed JWT proof, and its signature.
+// It returns session instructions and an optional challenge for subsequent refreshes.
+type RegistrationFunc func(ctx context.Context, userID string, proof *protocol.ProofJWT, signature string) (*protocol.SessionInstruction, *protocol.Challenge, error)
 
 // RefreshFunc is a callback that processes a DBSC refresh request.
-// It receives the session ID, parsed JWT proof, and signature, and returns
-// updated session instructions and a new challenge.
-type RefreshFunc func(ctx context.Context, sessionID string, proof *protocol.ProofJWT, signature string) (*protocol.SessionInstruction, *protocol.Challenge, error)
+// It receives the user ID, session ID, parsed JWT proof, and signature.
+// It returns updated session instructions and a new challenge.
+type RefreshFunc func(ctx context.Context, userID string, sessionID string, proof *protocol.ProofJWT, signature string) (*protocol.SessionInstruction, *protocol.Challenge, error)
 
 // RegistrationHandler creates an http.Handler for the DBSC registration endpoint.
+// The identify function is called first to determine which user is making the request.
 // The browser sends a POST with the Secure-Session-Response header containing a JWT proof.
-// The handler parses the proof, calls fn, and returns SessionInstruction as JSON.
-func RegistrationHandler(fn RegistrationFunc) http.Handler {
+// The handler parses the proof, calls fn with the user ID, and returns SessionInstruction as JSON.
+func RegistrationHandler(identify IdentifyFunc, fn RegistrationFunc) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		userID, err := identify(r)
+		if err != nil {
+			http.Error(w, "unauthorized: "+err.Error(), http.StatusUnauthorized)
 			return
 		}
 
@@ -35,7 +46,7 @@ func RegistrationHandler(fn RegistrationFunc) http.Handler {
 			return
 		}
 
-		instruction, challenge, err := fn(r.Context(), proof, sig)
+		instruction, challenge, err := fn(r.Context(), userID, proof, sig)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
@@ -52,13 +63,19 @@ func RegistrationHandler(fn RegistrationFunc) http.Handler {
 }
 
 // RefreshHandler creates an http.Handler for the DBSC refresh endpoint.
+// The identify function is called first to determine which user is making the request.
 // The browser sends a POST with the Sec-Secure-Session-Id and Secure-Session-Response headers.
-// The handler parses both, calls fn, and returns SessionInstruction as JSON
-// with a new Secure-Session-Challenge header.
-func RefreshHandler(fn RefreshFunc) http.Handler {
+// The handler parses both, calls fn with user ID and session ID, and returns SessionInstruction as JSON.
+func RefreshHandler(identify IdentifyFunc, fn RefreshFunc) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		userID, err := identify(r)
+		if err != nil {
+			http.Error(w, "unauthorized: "+err.Error(), http.StatusUnauthorized)
 			return
 		}
 
@@ -74,7 +91,7 @@ func RefreshHandler(fn RefreshFunc) http.Handler {
 			return
 		}
 
-		instruction, challenge, err := fn(r.Context(), sessionID, proof, sig)
+		instruction, challenge, err := fn(r.Context(), userID, sessionID, proof, sig)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
