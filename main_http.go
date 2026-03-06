@@ -1,0 +1,101 @@
+//go:build ignore
+
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+
+	"github.com/snowmerak/dbsc-go/lib/protocol"
+	dbschttp "github.com/snowmerak/dbsc-go/lib/wrapper/http"
+)
+
+func runHTTPServer() {
+	mux := http.NewServeMux()
+
+	// --- Login endpoint ---
+	mux.HandleFunc("POST /login", func(w http.ResponseWriter, r *http.Request) {
+		username := r.FormValue("username")
+		password := r.FormValue("password")
+
+		if !validateLogin(username, password) {
+			http.Error(w, "invalid credentials", http.StatusUnauthorized)
+			return
+		}
+
+		sess, err := createLoginSession(r.Context(), username)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+
+		// Set session cookie.
+		http.SetCookie(w, &http.Cookie{
+			Name:     "session_id",
+			Value:    sess.ID,
+			Path:     "/",
+			Secure:   true,
+			HttpOnly: true,
+			SameSite: http.SameSiteLaxMode,
+		})
+
+		// Send Secure-Session-Registration header to initiate DBSC.
+		reg := &protocol.Registration{
+			Algorithms: []protocol.Algorithm{protocol.AlgorithmES256, protocol.AlgorithmRS256},
+			Path:       "/dbsc/register",
+			Challenge:  sess.Challenge,
+		}
+		dbschttp.SetRegistration(w, reg)
+
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		json.NewEncoder(w).Encode(map[string]string{
+			"message":    "login successful",
+			"session_id": sess.ID,
+		})
+	})
+
+	// --- Identify user from session cookie ---
+	identifyFromCookie := func(r *http.Request) (string, error) {
+		cookie, err := r.Cookie("session_id")
+		if err != nil {
+			return "", errors.New("missing session_id cookie")
+		}
+		sess, err := store.Get(r.Context(), cookie.Value)
+		if err != nil {
+			return "", fmt.Errorf("invalid session: %w", err)
+		}
+		return sess.UserID, nil
+	}
+
+	// --- DBSC Registration endpoint ---
+	mux.Handle("POST /dbsc/register",
+		dbschttp.RegistrationHandler(identifyFromCookie, handleRegistration))
+
+	// --- DBSC Refresh endpoint ---
+	mux.Handle("POST /dbsc/refresh",
+		dbschttp.RefreshHandler(identifyFromCookie, handleRefresh))
+
+	// --- Status endpoint ---
+	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]string{
+			"service": "dbsc-go",
+			"mode":    "net/http",
+			"status":  "running",
+		})
+	})
+
+	addr := ":8443"
+	log.Printf("[net/http] DBSC example server starting on https://test.dbsc.mk%s", addr)
+	log.Printf("  POST /login              — login with username/password")
+	log.Printf("  POST /dbsc/register      — DBSC registration endpoint")
+	log.Printf("  POST /dbsc/refresh       — DBSC refresh endpoint")
+
+	if err := http.ListenAndServeTLS(addr, certFile, keyFile, mux); err != nil {
+		log.Fatalf("server error: %v", err)
+	}
+}
