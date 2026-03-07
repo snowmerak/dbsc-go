@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"strconv"
 
 	"github.com/snowmerak/dbsc-go/lib/protocol"
 	dbschttp "github.com/snowmerak/dbsc-go/lib/wrapper/http"
@@ -22,6 +23,7 @@ func runHTTPServer() {
 		password := r.FormValue("password")
 
 		if !validateLogin(username, password) {
+			addEvent("LOGIN_FAIL", username, "", "invalid credentials")
 			http.Error(w, "invalid credentials", http.StatusUnauthorized)
 			return
 		}
@@ -79,8 +81,23 @@ func runHTTPServer() {
 	mux.Handle("POST /dbsc/refresh",
 		dbschttp.RefreshHandler(identifyFromCookie, handleRefresh))
 
-	// --- Status endpoint ---
-	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
+	// --- Event log API ---
+	mux.HandleFunc("GET /api/events", func(w http.ResponseWriter, r *http.Request) {
+		sinceStr := r.URL.Query().Get("since")
+		since := 0
+		if sinceStr != "" {
+			since, _ = strconv.Atoi(sinceStr)
+		}
+		events := getEvents(since)
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{
+			"events": events,
+			"total":  getEventCount(),
+		})
+	})
+
+	// --- Status API ---
+	mux.HandleFunc("GET /api/status", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]string{
 			"service": "dbsc-go",
@@ -89,11 +106,11 @@ func runHTTPServer() {
 		})
 	})
 
+	// --- Serve static files (test UI) ---
+	mux.Handle("GET /", http.FileServer(http.Dir("static")))
+
 	addr := ":8443"
 	log.Printf("[net/http] DBSC example server starting on https://test.dbsc.mk%s", addr)
-	log.Printf("  POST /login              — login with username/password")
-	log.Printf("  POST /dbsc/register      — DBSC registration endpoint")
-	log.Printf("  POST /dbsc/refresh       — DBSC refresh endpoint")
 
 	if err := http.ListenAndServeTLS(addr, certFile, keyFile, mux); err != nil {
 		log.Fatalf("server error: %v", err)

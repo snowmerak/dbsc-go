@@ -128,8 +128,14 @@ func ParseSessionResponse(r *http.Request) (*protocol.ProofJWT, string, error) {
 }
 
 // ParseSessionID parses the Sec-Secure-Session-Id request header.
+// Falls back to "session_id" query parameter for test UIs,
+// since browsers block Sec- prefixed headers from JavaScript.
 func ParseSessionID(r *http.Request) string {
-	return trimQuotes(r.Header.Get("Sec-Secure-Session-Id"))
+	id := trimQuotes(r.Header.Get("Sec-Secure-Session-Id"))
+	if id == "" {
+		id = r.URL.Query().Get("session_id")
+	}
+	return id
 }
 
 // trimQuotes removes surrounding double quotes from structured header string values.

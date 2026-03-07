@@ -6,9 +6,11 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
+	"sync"
 	"time"
 
 	"github.com/snowmerak/dbsc-go/lib/protocol"
@@ -32,12 +34,60 @@ func validateLogin(username, password string) bool {
 
 var store session.Store = inmemory.New()
 
+// --- Event Log ---
+
+type Event struct {
+	Time    string `json:"time"`
+	Type    string `json:"type"`
+	User    string `json:"user,omitempty"`
+	Session string `json:"session,omitempty"`
+	Detail  string `json:"detail,omitempty"`
+}
+
+var (
+	eventLog   []Event
+	eventLogMu sync.RWMutex
+)
+
+func addEvent(typ, user, sessionID, detail string) {
+	eventLogMu.Lock()
+	defer eventLogMu.Unlock()
+	e := Event{
+		Time:    time.Now().Format("15:04:05"),
+		Type:    typ,
+		User:    user,
+		Session: sessionID,
+		Detail:  detail,
+	}
+	eventLog = append(eventLog, e)
+	if len(eventLog) > 100 {
+		eventLog = eventLog[len(eventLog)-100:]
+	}
+	log.Printf("[%s] user=%s session=%s %s", typ, user, sessionID, detail)
+}
+
+func getEvents(since int) []Event {
+	eventLogMu.RLock()
+	defer eventLogMu.RUnlock()
+	if since >= len(eventLog) {
+		return nil
+	}
+	result := make([]Event, len(eventLog)-since)
+	copy(result, eventLog[since:])
+	return result
+}
+
+func getEventCount() int {
+	eventLogMu.RLock()
+	defer eventLogMu.RUnlock()
+	return len(eventLog)
+}
+
 // --- Helper Functions ---
 
 func generateChallenge() string {
 	b := make([]byte, 32)
 	if _, err := rand.Read(b); err != nil {
-		log.Printf("failed to generate challenge: %v", err)
 		return "fallback-challenge"
 	}
 	return hex.EncodeToString(b)
@@ -57,12 +107,11 @@ func createLoginSession(ctx context.Context, userID string) (*session.Session, e
 	if err := store.Create(ctx, sess); err != nil {
 		return nil, fmt.Errorf("create session: %w", err)
 	}
+	addEvent("LOGIN", userID, sess.ID, fmt.Sprintf("challenge=%s", sess.Challenge[:16]+"..."))
 	return sess, nil
 }
 
 func handleRegistration(ctx context.Context, userID string, proof *protocol.ProofJWT, signature string) (*protocol.SessionInstruction, *protocol.Challenge, error) {
-	log.Printf("[DBSC Registration] user=%s, alg=%s", userID, proof.Header.Algorithm)
-
 	sessions, err := store.GetByUserID(ctx, userID)
 	if err != nil {
 		return nil, nil, fmt.Errorf("get sessions: %w", err)
@@ -76,7 +125,16 @@ func handleRegistration(ctx context.Context, userID string, proof *protocol.Proo
 		}
 	}
 	if sess == nil {
+		addEvent("REG_FAIL", userID, "", "no active session")
 		return nil, nil, fmt.Errorf("no active session for user %s", userID)
+	}
+
+	jwkStr := ""
+	if len(proof.Header.JWK) > 0 {
+		jwkStr = string(proof.Header.JWK)
+		if len(jwkStr) > 60 {
+			jwkStr = jwkStr[:60] + "..."
+		}
 	}
 
 	sess.State = session.StateBound
@@ -88,42 +146,25 @@ func handleRegistration(ctx context.Context, userID string, proof *protocol.Proo
 		return nil, nil, fmt.Errorf("update session: %w", err)
 	}
 
-	newChallenge := &protocol.Challenge{
-		Value:     sess.Challenge,
-		SessionID: sess.ID,
-	}
+	addEvent("REGISTER", userID, sess.ID, fmt.Sprintf("alg=%s jwk=%s", proof.Header.Algorithm, jwkStr))
 
-	instruction := &protocol.SessionInstruction{
-		SessionIdentifier: sess.ID,
-		RefreshURL:        "/dbsc/refresh",
-		Scope: &protocol.SessionScope{
-			IncludeSite: false,
-		},
-		Credentials: []protocol.SessionCredential{
-			{
-				Type:       "cookie",
-				Name:       "session_id",
-				Attributes: "Secure; HttpOnly; SameSite=Lax",
-			},
-		},
-	}
-
-	return instruction, newChallenge, nil
+	return makeInstruction(sess), makeChallenge(sess), nil
 }
 
 func handleRefresh(ctx context.Context, userID string, sessionID string, proof *protocol.ProofJWT, signature string) (*protocol.SessionInstruction, *protocol.Challenge, error) {
-	log.Printf("[DBSC Refresh] user=%s, session=%s", userID, sessionID)
-
 	sess, err := store.Get(ctx, sessionID)
 	if err != nil {
+		addEvent("REFRESH_FAIL", userID, sessionID, "session not found")
 		return nil, nil, fmt.Errorf("get session: %w", err)
 	}
 
 	if sess.UserID != userID {
+		addEvent("REFRESH_FAIL", userID, sessionID, "user mismatch")
 		return nil, nil, fmt.Errorf("session does not belong to user")
 	}
 
 	if sess.State != session.StateBound {
+		addEvent("REFRESH_FAIL", userID, sessionID, "not bound")
 		return nil, nil, fmt.Errorf("session is not device-bound")
 	}
 
@@ -135,27 +176,31 @@ func handleRefresh(ctx context.Context, userID string, sessionID string, proof *
 		return nil, nil, fmt.Errorf("update session: %w", err)
 	}
 
-	newChallenge := &protocol.Challenge{
-		Value:     sess.Challenge,
-		SessionID: sess.ID,
-	}
+	addEvent("REFRESH", userID, sessionID, "session extended")
 
-	instruction := &protocol.SessionInstruction{
+	return makeInstruction(sess), makeChallenge(sess), nil
+}
+
+func makeInstruction(sess *session.Session) *protocol.SessionInstruction {
+	return &protocol.SessionInstruction{
 		SessionIdentifier: sess.ID,
 		RefreshURL:        "/dbsc/refresh",
-		Scope: &protocol.SessionScope{
-			IncludeSite: false,
-		},
+		Scope:             &protocol.SessionScope{IncludeSite: false},
 		Credentials: []protocol.SessionCredential{
-			{
-				Type:       "cookie",
-				Name:       "session_id",
-				Attributes: "Secure; HttpOnly; SameSite=Lax",
-			},
+			{Type: "cookie", Name: "session_id", Attributes: "Secure; HttpOnly; SameSite=Lax"},
 		},
 	}
+}
 
-	return instruction, newChallenge, nil
+func makeChallenge(sess *session.Session) *protocol.Challenge {
+	return &protocol.Challenge{Value: sess.Challenge, SessionID: sess.ID}
+}
+
+// --- JSON helpers ---
+
+func toJSON(v any) string {
+	b, _ := json.Marshal(v)
+	return string(b)
 }
 
 // TLS cert/key paths.

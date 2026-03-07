@@ -106,8 +106,14 @@ func ParseSessionResponse(c fiber.Ctx) (*protocol.ProofJWT, string, error) {
 }
 
 // ParseSessionID parses the Sec-Secure-Session-Id request header.
+// Falls back to "session_id" query parameter for test UIs,
+// since browsers block Sec- prefixed headers from JavaScript.
 func ParseSessionID(c fiber.Ctx) string {
-	return trimQuotes(c.Get("Sec-Secure-Session-Id"))
+	id := trimQuotes(c.Get("Sec-Secure-Session-Id"))
+	if id == "" {
+		id = c.Query("session_id")
+	}
+	return id
 }
 
 // trimQuotes removes surrounding double quotes from structured header string values.

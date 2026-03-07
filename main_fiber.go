@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strconv"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/snowmerak/dbsc-go/lib/protocol"
@@ -22,6 +23,7 @@ func runFiberServer() {
 		password := c.FormValue("password")
 
 		if !validateLogin(username, password) {
+			addEvent("LOGIN_FAIL", username, "", "invalid credentials")
 			return fiber.NewError(fiber.StatusUnauthorized, "invalid credentials")
 		}
 
@@ -75,13 +77,28 @@ func runFiberServer() {
 	app.Post("/dbsc/refresh",
 		dbscfiber.RefreshHandler(identifyFromCookie, handleRefresh))
 
-	// --- Status endpoint ---
-	app.Get("/", func(c fiber.Ctx) error {
+	// --- Event log API ---
+	app.Get("/api/events", func(c fiber.Ctx) error {
+		since, _ := strconv.Atoi(c.Query("since", "0"))
+		events := getEvents(since)
+		return c.JSON(fiber.Map{
+			"events": events,
+			"total":  getEventCount(),
+		})
+	})
+
+	// --- Status API ---
+	app.Get("/api/status", func(c fiber.Ctx) error {
 		return c.JSON(fiber.Map{
 			"service": "dbsc-go",
 			"mode":    "fiber",
 			"status":  "running",
 		})
+	})
+
+	// --- Serve static files (test UI) ---
+	app.Get("/*", func(c fiber.Ctx) error {
+		return c.SendFile("static/index.html")
 	})
 
 	// Load TLS certificate.
@@ -96,9 +113,6 @@ func runFiberServer() {
 
 	addr := ":8443"
 	log.Printf("[fiber] DBSC example server starting on https://test.dbsc.mk%s", addr)
-	log.Printf("  POST /login              — login with username/password")
-	log.Printf("  POST /dbsc/register      — DBSC registration endpoint")
-	log.Printf("  POST /dbsc/refresh       — DBSC refresh endpoint")
 
 	ln, err := tls.Listen("tcp", addr, tlsConfig)
 	if err != nil {
