@@ -91,6 +91,38 @@ func main() {
 }
 ```
 
+## Using with Web Frameworks (Gin, Echo)
+
+Because our HTTP wrapper (`lib/wrapper/http`) implements standard `http.HandlerFunc`, you can easily adapt it to other popular Go web frameworks without a dedicated wrapper package:
+
+### Gin Example
+
+Use Gin's built-in `gin.WrapF()` adapter:
+
+```go
+r := gin.Default()
+
+// Wrap standard http.HandlerFunc into Gin framework handlers
+r.POST("/dbsc/register", gin.WrapF(dbscManager.RegisterHandler()))
+r.POST("/dbsc/refresh", gin.WrapF(dbscManager.RefreshHandler()))
+
+r.RunTLS(":8444", "cert.pem", "key.pem")
+```
+
+### Echo Example
+
+Use Echo's built-in `echo.WrapHandler()` adapter:
+
+```go
+e := echo.New()
+
+// Wrap standard http.HandlerFunc into Echo framework handlers
+e.POST("/dbsc/register", echo.WrapHandler(http.HandlerFunc(dbscManager.RegisterHandler())))
+e.POST("/dbsc/refresh", echo.WrapHandler(http.HandlerFunc(dbscManager.RefreshHandler())))
+
+e.StartTLS(":8445", "cert.pem", "key.pem")
+```
+
 ## Running the Examples
 
 You must use HTTPS context for DBSC to run properly in modern browsers.
