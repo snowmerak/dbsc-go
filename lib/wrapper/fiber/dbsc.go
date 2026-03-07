@@ -187,7 +187,7 @@ func (m *Manager) RefreshHandler() fiber.Handler {
 			log.Printf("[Refresh] Incoming Secure-Session-Response header: '%s'", c.Get("Secure-Session-Response"))
 			log.Printf("[Refresh] All Request Headers: %s", c.Request().Header.String())
 
-			challenge := &protocol.Challenge{Value: sess.Challenge} // No ID to avoid Chrome strict match errors
+			challenge := &protocol.Challenge{Value: sess.Challenge, SessionID: sess.ID} // Restore ID so Chrome knows which session this challenge is for
 			SetChallenge(c, challenge)
 			return c.Status(fiber.StatusForbidden).SendString("Secure-Session-Challenge issued")
 		}
