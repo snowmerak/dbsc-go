@@ -97,6 +97,16 @@ func (m *Manager) InitiateSession(w http.ResponseWriter, r *http.Request, userID
 	return sess, nil
 }
 
+// GetSession extracts the session ID from the request and retrieves it from the store.
+// Returns ErrSessionNotFound if the cookie is missing or the session is invalid/expired.
+func (m *Manager) GetSession(r *http.Request) (*session.Session, error) {
+	cookie, err := r.Cookie(m.cfg.CookieName)
+	if err != nil {
+		return nil, session.ErrSessionNotFound
+	}
+	return m.cfg.Store.Get(r.Context(), cookie.Value)
+}
+
 // RegisterHandler returns an http.HandlerFunc that automatically handles DBSC registration.
 func (m *Manager) RegisterHandler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {

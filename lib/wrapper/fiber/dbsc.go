@@ -96,6 +96,16 @@ func (m *Manager) InitiateSession(c fiber.Ctx, userID string) (*session.Session,
 	return sess, nil
 }
 
+// GetSession extracts the session ID from the request and retrieves it from the store.
+// Returns ErrSessionNotFound if the cookie is missing or the session is invalid/expired.
+func (m *Manager) GetSession(c fiber.Ctx) (*session.Session, error) {
+	sessionID := c.Cookies(m.cfg.CookieName)
+	if sessionID == "" {
+		return nil, session.ErrSessionNotFound
+	}
+	return m.cfg.Store.Get(c.Context(), sessionID)
+}
+
 // RegisterHandler returns a fiber.Handler that automatically handles DBSC registration.
 func (m *Manager) RegisterHandler() fiber.Handler {
 	return func(c fiber.Ctx) error {

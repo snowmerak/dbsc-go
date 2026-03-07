@@ -51,6 +51,11 @@ type Session struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
+// IsBound returns true if the session has been successfully bound to a device via DBSC.
+func (s *Session) IsBound() bool {
+	return s.State == StateBound
+}
+
 // Store is the interface for session persistence backends.
 type Store interface {
 	// Create persists a new session.

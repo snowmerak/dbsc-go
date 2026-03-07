@@ -87,6 +87,24 @@ func main() {
 		w.Write([]byte("Login successful"))
 	})
 
+	// 4. Verify DBSC status on protected routes
+	mux.HandleFunc("GET /protected", func(w http.ResponseWriter, r *http.Request) {
+		// GetSession automatically reads the cookie and fetches from the Store
+		sess, err := dbscManager.GetSession(r)
+		if err != nil {
+			http.Error(w, "Unauthorized or session expired", http.StatusUnauthorized)
+			return
+		}
+
+		// Check if the current session has successfully completed DBSC hardware binding
+		if !sess.IsBound() {
+			http.Error(w, "Session is not device-bound", http.StatusForbidden)
+			return
+		}
+
+		w.Write([]byte("Welcome to the highly secure area!"))
+	})
+
 	http.ListenAndServeTLS(":8447", "cert.pem", "key.pem", mux)
 }
 ```
