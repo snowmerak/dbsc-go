@@ -22,8 +22,9 @@ type Config struct {
 	CookieDomain string
 	Secure       bool
 	SameSite     http.SameSite
-	SessionTTL   time.Duration
-	Logger       *slog.Logger // Optional
+	CookieTTL    time.Duration // Time-to-live for the browser cookie
+	SessionTTL   time.Duration // Time-to-live for the server session. 0 = Infinite.
+	Logger       *slog.Logger  // Optional
 }
 
 // Manager is the fully autonomous DBSC handler for net/http.
@@ -36,8 +37,8 @@ func New(cfg Config) *Manager {
 	if cfg.CookieName == "" {
 		cfg.CookieName = "session_id"
 	}
-	if cfg.SessionTTL == 0 {
-		cfg.SessionTTL = 24 * time.Hour
+	if cfg.CookieTTL == 0 {
+		cfg.CookieTTL = 1 * time.Hour
 	}
 	if cfg.CookiePath == "" {
 		cfg.CookiePath = "/"
@@ -60,15 +61,18 @@ func generateChallenge() string {
 // InitiateSession creates an initial session, saves it, and injects the cookie & DBSC registration header.
 func (m *Manager) InitiateSession(w http.ResponseWriter, r *http.Request, userID string) (*session.Session, error) {
 	now := time.Now()
-	expiresAt := now.Add(m.cfg.SessionTTL)
 
 	sess := &session.Session{
 		ID:        session.NewID(),
 		UserID:    userID,
 		State:     session.StateActive,
 		Challenge: generateChallenge(),
-		ExpiresAt: &expiresAt,
 		CreatedAt: now,
+	}
+
+	if m.cfg.SessionTTL > 0 {
+		expiresAt := now.Add(m.cfg.SessionTTL)
+		sess.ExpiresAt = &expiresAt
 	}
 
 	if err := m.cfg.Store.Create(r.Context(), sess); err != nil {
@@ -129,9 +133,12 @@ func (m *Manager) RegisterHandler() http.HandlerFunc {
 		sess.Algorithm = proof.Header.Algorithm
 		sess.Challenge = generateChallenge()
 
-		// Optional renewal of TTL
-		expiresAt := time.Now().Add(m.cfg.SessionTTL)
-		sess.ExpiresAt = &expiresAt
+		if m.cfg.SessionTTL > 0 {
+			expiresAt := time.Now().Add(m.cfg.SessionTTL)
+			sess.ExpiresAt = &expiresAt
+		} else {
+			sess.ExpiresAt = nil
+		}
 
 		if err := m.cfg.Store.Update(r.Context(), sess); err != nil {
 			http.Error(w, "failed to update session", http.StatusInternalServerError)
@@ -189,8 +196,13 @@ func (m *Manager) RefreshHandler() http.HandlerFunc {
 		}
 
 		sess.Challenge = generateChallenge()
-		expiresAt := time.Now().Add(m.cfg.SessionTTL)
-		sess.ExpiresAt = &expiresAt
+
+		if m.cfg.SessionTTL > 0 {
+			expiresAt := time.Now().Add(m.cfg.SessionTTL)
+			sess.ExpiresAt = &expiresAt
+		} else {
+			sess.ExpiresAt = nil
+		}
 
 		if err := m.cfg.Store.Update(r.Context(), sess); err != nil {
 			http.Error(w, "failed to renew session", http.StatusInternalServerError)
@@ -247,7 +259,7 @@ func (m *Manager) setCookie(w http.ResponseWriter, value string) {
 		Secure:   m.cfg.Secure,
 		HttpOnly: true,
 		SameSite: m.cfg.SameSite,
-		MaxAge:   int(m.cfg.SessionTTL.Seconds()),
+		MaxAge:   int(m.cfg.CookieTTL.Seconds()),
 	})
 }
 

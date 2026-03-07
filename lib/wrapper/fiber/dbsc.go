@@ -20,9 +20,10 @@ type Config struct {
 	CookiePath   string
 	CookieDomain string
 	Secure       bool
-	SameSite     string // "Lax", "Strict", "None"
-	SessionTTL   time.Duration
-	Logger       *slog.Logger // Optional
+	SameSite     string        // "Lax", "Strict", "None"
+	CookieTTL    time.Duration // Time-to-live for the browser cookie
+	SessionTTL   time.Duration // Time-to-live for the server session. 0 = Infinite.
+	Logger       *slog.Logger  // Optional
 }
 
 // Manager is the fully autonomous DBSC handler.
@@ -35,8 +36,8 @@ func New(cfg Config) *Manager {
 	if cfg.CookieName == "" {
 		cfg.CookieName = "session_id"
 	}
-	if cfg.SessionTTL == 0 {
-		cfg.SessionTTL = 24 * time.Hour
+	if cfg.CookieTTL == 0 {
+		cfg.CookieTTL = 1 * time.Hour
 	}
 	if cfg.CookiePath == "" {
 		cfg.CookiePath = "/"
@@ -59,15 +60,18 @@ func generateChallenge() string {
 // InitiateSession creates an initial session, saves it, and injects the cookie & DBSC registration header.
 func (m *Manager) InitiateSession(c fiber.Ctx, userID string) (*session.Session, error) {
 	now := time.Now()
-	expiresAt := now.Add(m.cfg.SessionTTL)
 
 	sess := &session.Session{
 		ID:        session.NewID(),
 		UserID:    userID,
 		State:     session.StateActive,
 		Challenge: generateChallenge(),
-		ExpiresAt: &expiresAt,
 		CreatedAt: now,
+	}
+
+	if m.cfg.SessionTTL > 0 {
+		expiresAt := now.Add(m.cfg.SessionTTL)
+		sess.ExpiresAt = &expiresAt
 	}
 
 	if err := m.cfg.Store.Create(c.Context(), sess); err != nil {
@@ -119,9 +123,12 @@ func (m *Manager) RegisterHandler() fiber.Handler {
 		sess.Algorithm = proof.Header.Algorithm
 		sess.Challenge = generateChallenge()
 
-		// Optional renewal of TTL
-		expiresAt := time.Now().Add(m.cfg.SessionTTL)
-		sess.ExpiresAt = &expiresAt
+		if m.cfg.SessionTTL > 0 {
+			expiresAt := time.Now().Add(m.cfg.SessionTTL)
+			sess.ExpiresAt = &expiresAt
+		} else {
+			sess.ExpiresAt = nil
+		}
 
 		if err := m.cfg.Store.Update(c.Context(), sess); err != nil {
 			return fiber.NewError(fiber.StatusInternalServerError, "failed to update session")
@@ -166,8 +173,13 @@ func (m *Manager) RefreshHandler() fiber.Handler {
 		}
 
 		sess.Challenge = generateChallenge()
-		expiresAt := time.Now().Add(m.cfg.SessionTTL)
-		sess.ExpiresAt = &expiresAt
+
+		if m.cfg.SessionTTL > 0 {
+			expiresAt := time.Now().Add(m.cfg.SessionTTL)
+			sess.ExpiresAt = &expiresAt
+		} else {
+			sess.ExpiresAt = nil
+		}
 
 		if err := m.cfg.Store.Update(c.Context(), sess); err != nil {
 			return fiber.NewError(fiber.StatusInternalServerError, "failed to renew session")
@@ -208,7 +220,7 @@ func (m *Manager) setCookie(c fiber.Ctx, value string) {
 		Secure:   m.cfg.Secure,
 		HTTPOnly: true,
 		SameSite: m.cfg.SameSite,
-		MaxAge:   int(m.cfg.SessionTTL.Seconds()),
+		MaxAge:   int(m.cfg.CookieTTL.Seconds()),
 	})
 }
 

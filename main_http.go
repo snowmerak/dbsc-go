@@ -19,7 +19,8 @@ func runHTTPServer() {
 	dbscManager := dbschttp.New(dbschttp.Config{
 		Store:      store, // use the global store from main.go
 		CookieName: "session_id",
-		SessionTTL: 24 * time.Hour,
+		CookieTTL:  1 * time.Minute,
+		SessionTTL: 0,
 		Secure:     true,
 		Logger:     logger,
 	})
