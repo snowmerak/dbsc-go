@@ -355,6 +355,20 @@
             <div id="loginResult" style="margin-top:0.75rem; font-size:0.8rem; display:none;"></div>
         </div>
 
+        <!-- Protected Resource Test -->
+        <div class="card">
+            <h2>🛡️ Protected Resource</h2>
+            <div class="info-box">
+                쿠키가 만료된 상태에서 요청하면 Chrome이 자동으로 <code>/dbsc/refresh</code>를 먼저 호출합니다.<br>
+                <strong>Start Auto-Poll</strong>을 누르면 10초마다 <code>/api/me</code>를 호출합니다.
+            </div>
+            <div class="form-row">
+                <button onclick="fetchMe()">Request /api/me</button>
+                <button onclick="toggleAutoPoll()" id="btnAutoPoll" class="secondary">Start Auto-Poll (10s)</button>
+            </div>
+            <div id="meResult" style="margin-top:0.75rem; font-size:0.8rem; display:none;"></div>
+        </div>
+
         <!-- Server Event Log -->
         <div class="card">
             <h2>
@@ -464,6 +478,37 @@
                 eventOffset = data.total;
             } catch (e) {
                 // Server unreachable, ignore
+            }
+        }
+
+        // --- Fetch protected resource ---
+        async function fetchMe() {
+            const result = document.getElementById('meResult');
+            result.style.display = 'block';
+            try {
+                const resp = await fetch('/api/me');
+                const data = await resp.json();
+                if (resp.ok) {
+                    result.innerHTML = `<span style="color:var(--green)">✓ ${data.user}</span> — <code>${data.time}</code>`;
+                } else {
+                    result.innerHTML = `<span style="color:var(--red)">✗ ${resp.status} ${data.message || resp.statusText}</span>`;
+                }
+            } catch (e) {
+                result.innerHTML = `<span style="color:var(--red)">✗ ${e.message}</span>`;
+            }
+        }
+
+        let autoPoll = null;
+        function toggleAutoPoll() {
+            const btn = document.getElementById('btnAutoPoll');
+            if (autoPoll) {
+                clearInterval(autoPoll);
+                autoPoll = null;
+                btn.textContent = 'Start Auto-Poll (10s)';
+            } else {
+                fetchMe();
+                autoPoll = setInterval(fetchMe, 10000);
+                btn.textContent = 'Stop Auto-Poll';
             }
         }
 

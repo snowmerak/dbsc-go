@@ -9,6 +9,7 @@ import (
 	"log"
 	"log/slog"
 	"strconv"
+	"time"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/snowmerak/dbsc-go/lib/protocol"
@@ -42,6 +43,7 @@ func runFiberServer() {
 			Secure:   true,
 			HTTPOnly: true,
 			SameSite: "Lax",
+			MaxAge:   60,
 		})
 
 		// Send Secure-Session-Registration header to initiate DBSC.
@@ -97,6 +99,18 @@ func runFiberServer() {
 			"service": "dbsc-go",
 			"mode":    "fiber",
 			"status":  "running",
+		})
+	})
+
+	// --- Protected resource (triggers DBSC refresh when cookie expired) ---
+	app.Get("/api/me", func(c fiber.Ctx) error {
+		userID, err := identifyFromCookie(c)
+		if err != nil {
+			return fiber.NewError(fiber.StatusUnauthorized, "unauthorized: "+err.Error())
+		}
+		return c.JSON(fiber.Map{
+			"user": userID,
+			"time": time.Now().Format("15:04:05"),
 		})
 	})
 

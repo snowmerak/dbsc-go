@@ -1,3 +1,3 @@
 # dbsc-go
 
-`test.dbsc.mk`
+`localhost:8443`

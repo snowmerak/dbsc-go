@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/snowmerak/dbsc-go/lib/protocol"
 	dbschttp "github.com/snowmerak/dbsc-go/lib/wrapper/http"
@@ -44,6 +45,7 @@ func runHTTPServer() {
 			Secure:   true,
 			HttpOnly: true,
 			SameSite: http.SameSiteLaxMode,
+			MaxAge:   60,
 		})
 
 		// Send Secure-Session-Registration header to initiate DBSC.
@@ -107,6 +109,20 @@ func runHTTPServer() {
 			"service": "dbsc-go",
 			"mode":    "net/http",
 			"status":  "running",
+		})
+	})
+
+	// --- Protected resource (triggers DBSC refresh when cookie expired) ---
+	mux.HandleFunc("GET /api/me", func(w http.ResponseWriter, r *http.Request) {
+		userID, err := identifyFromCookie(r)
+		if err != nil {
+			http.Error(w, "unauthorized: "+err.Error(), http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]string{
+			"user": userID,
+			"time": time.Now().Format("15:04:05"),
 		})
 	})
 
