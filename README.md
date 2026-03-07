@@ -1,3 +1,106 @@
 # dbsc-go
 
-`localhost:8445`
+An experimental Go implementation of the Device Bound Session Credentials (DBSC) protocol for securing web sessions against cookie theft.
+
+DBSC binds user web sessions to their specific device using a secure hardware enclave (e.g., TPM). Even if an attacker steals the session cookie, they cannot use it without possessing the non-exportable private key stored on the user's authentic device.
+
+## Features
+
+- **Autonomous DBSC Managers**: High-level wrappers for `net/http` and `gofiber/fiber/v3` that abstract the complex DBSC state machine away from your business logic.
+- **Spec Compliant**: Implements the latest W3C working drafts for DBSC handshake flows. 
+- **Decoupled TTLs**: Support for short-lived browser cookies (`CookieTTL`) combined with long-lived backend sessions (`SessionTTL`), perfectly leveraging the DBSC background refresh scheduler.
+- **Event Hooks**: Observe session lifecycle events (Login, Register, Refresh, Terminate) through asynchronous callbacks to integrate with your application's logging or metrics.
+
+## Supported Frameworks
+
+- Standard `net/http` (`lib/wrapper/http`)
+- Fiber v3 (`lib/wrapper/fiber`)
+
+## The DBSC Flow (How it works)
+
+`dbsc-go` completely manages the three key phases of a DBSC session:
+
+1. **Initiation (Login)**
+   When a user successfully authenticates (e.g., via password or OAuth), the server calls `InitiateSession()`, which responds with a `Secure-Session-Registration` header and a short-lived cookie. This triggers the browser to generate a new cryptographic keypair in its TPM.
+
+2. **Registration (Binding)**
+   The browser immediately reaches out to the `/dbsc/register` endpoint with a JWT proof signed by the newly created private key. 
+   - If the proof is missing or invalid, the Manager issues a `403 Forbidden` response along with a `Secure-Session-Challenge`.
+   - Once verified, the Manager associates the public key with the active session (State Bound), and returns the DBSC `SessionInstruction` JSON telling the browser how to maintain the session.
+
+3. **Background Refresh**
+   Before the short-lived cookie expires, the browser silently sends a request to `/dbsc/refresh`.
+   - To save bandwidth, the browser initially sends an optimistic fetch (no proof).
+   - Expectedly, the Manager rejects this with a `403 Forbidden` and a fresh `Secure-Session-Challenge` attached to the user's `SessionID`.
+   - The browser signs the challenge using its TPM and retries. The Manager validates the proof, generates a new short-lived cookie, and extends the session.
+
+## Usage Example
+
+Initialize the DBSC Manager and inject it into your application logic:
+
+```go
+package main
+
+import (
+	"log/slog"
+	"net/http"
+	"time"
+
+	dbschttp "github.com/snowmerak/dbsc-go/lib/wrapper/http"
+	// Choose your memory or database store implementation
+	"github.com/snowmerak/dbsc-go/lib/session/memory" 
+)
+
+func main() {
+	store := memory.New() // Note: Use a persistent store in production!
+	logger := slog.Default()
+
+	// 1. Configure the DBSC engine
+	dbscManager := dbschttp.New(dbschttp.Config{
+		Store:      store,
+		CookieName: "session_id",
+		CookieTTL:  10 * time.Minute, // Short-lived bound cookie
+		SessionTTL: 0,                // 0 means infinite backend session (relies on refresh)
+		Secure:     true,             // Always use HTTPS for DBSC
+		Logger:     logger,
+	})
+
+	mux := http.NewServeMux()
+
+	// 2. Attach the fully automated registration and refresh handlers
+	mux.HandleFunc("POST /dbsc/register", dbscManager.RegisterHandler())
+	mux.HandleFunc("POST /dbsc/refresh", dbscManager.RefreshHandler())
+
+	// 3. Initiate the session upon successful user login
+	mux.HandleFunc("POST /login", func(w http.ResponseWriter, r *http.Request) {
+		// Verify user credentials here...
+		username := "alice"
+
+		// dbsc-go creates the session and injects the DBSC Registration headers
+		_, err := dbscManager.InitiateSession(w, r, username)
+		if err != nil {
+			http.Error(w, "Failed to initiate session", http.StatusInternalServerError)
+			return
+		}
+		
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("Login successful"))
+	})
+
+	http.ListenAndServeTLS(":8447", "cert.pem", "key.pem", mux)
+}
+```
+
+## Running the Examples
+
+You must use HTTPS context for DBSC to run properly in modern browsers. 
+
+```bash
+# Run the HTTP example
+go run . -mode http
+
+# Run the Fiber example
+go run . -mode fiber
+```
+
+Make sure you've enabled `chrome://flags/#enable-bound-session-credentials` if you are targeting early Chrome implementations.
