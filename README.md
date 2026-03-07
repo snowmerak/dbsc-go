@@ -93,7 +93,21 @@ func main() {
 
 ## Running the Examples
 
-You must use HTTPS context for DBSC to run properly in modern browsers. 
+You must use HTTPS context for DBSC to run properly in modern browsers.
+We highly recommend using [`mkcert`](https://github.com/FiloSottile/mkcert) to easily generate locally-trusted development certificates.
+
+```bash
+# 1. Install mkcert (if you haven't already)
+mkcert -install
+
+# 2. Generate local certificates for the development domain
+mkcert -cert-file cert.pem -key-file key.pem test.dbsc.mk localhost 127.0.0.1 ::1
+
+# 3. Add the test domain to your hosts file (e.g., /etc/hosts or C:\Windows\System32\drivers\etc\hosts)
+# 127.0.0.1  test.dbsc.mk
+```
+
+Once your certificates are generated and trusted, you can run the servers:
 
 ```bash
 # Run the HTTP example
@@ -104,3 +118,9 @@ go run . -mode fiber
 ```
 
 Make sure you've enabled `chrome://flags/#enable-bound-session-credentials` if you are targeting early Chrome implementations.
+
+## References
+
+- [Device Bound Session Credentials (DBSC) - Web Platform Docs](https://developer.chrome.com/docs/web-platform/device-bound-session-credentials)
+- [DBSC Origin Trial - Chrome for Developers Space](https://developer.chrome.com/blog/dbsc-origin-trial)
+- [W3C WebAppSec DBSC - Working Draft](https://github.com/w3c/webappsec-dbsc)
