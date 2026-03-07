@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"log"
 	"log/slog"
 	"strings"
 	"time"
@@ -115,7 +116,9 @@ func (m *Manager) RegisterHandler() fiber.Handler {
 
 		proof, _, err := ParseSessionResponse(c)
 		if err != nil {
-			return fiber.NewError(fiber.StatusBadRequest, "invalid Secure-Session-Response: "+err.Error())
+			challenge := &protocol.Challenge{Value: sess.Challenge, SessionID: sess.ID}
+			SetChallenge(c, challenge)
+			return c.Status(fiber.StatusUnauthorized).SendString("Secure-Session-Challenge issued")
 		}
 
 		// Bind keys to session.
@@ -150,8 +153,6 @@ func (m *Manager) RegisterHandler() fiber.Handler {
 		}
 
 		instruction := m.makeInstruction(sess)
-		challenge := &protocol.Challenge{Value: sess.Challenge, SessionID: sess.ID}
-		SetChallenge(c, challenge)
 		m.setCookie(c, instruction.SessionIdentifier)
 
 		return c.JSON(instruction)
@@ -180,7 +181,9 @@ func (m *Manager) RefreshHandler() fiber.Handler {
 
 		_, _, err = ParseSessionResponse(c)
 		if err != nil {
-			return fiber.NewError(fiber.StatusBadRequest, "invalid Secure-Session-Response: "+err.Error())
+			challenge := &protocol.Challenge{Value: sess.Challenge, SessionID: sess.ID}
+			SetChallenge(c, challenge)
+			return c.Status(fiber.StatusUnauthorized).SendString("Secure-Session-Challenge issued")
 		}
 
 		sess.Challenge = generateChallenge()
@@ -204,10 +207,9 @@ func (m *Manager) RefreshHandler() fiber.Handler {
 		}
 
 		instruction := m.makeInstruction(sess)
-		challenge := &protocol.Challenge{Value: sess.Challenge, SessionID: sess.ID}
-		SetChallenge(c, challenge)
 		m.setCookie(c, sessionID)
 
+		log.Printf("instruct: %v", instruction)
 		return c.JSON(instruction)
 	}
 }

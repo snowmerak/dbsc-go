@@ -124,7 +124,9 @@ func (m *Manager) RegisterHandler() http.HandlerFunc {
 
 		proof, _, err := ParseSessionResponse(r)
 		if err != nil {
-			http.Error(w, "invalid Secure-Session-Response: "+err.Error(), http.StatusBadRequest)
+			challenge := &protocol.Challenge{Value: sess.Challenge, SessionID: sess.ID}
+			SetChallenge(w, challenge)
+			http.Error(w, "Secure-Session-Challenge issued", http.StatusUnauthorized)
 			return
 		}
 
@@ -161,8 +163,6 @@ func (m *Manager) RegisterHandler() http.HandlerFunc {
 		}
 
 		instruction := m.makeInstruction(sess)
-		challenge := &protocol.Challenge{Value: sess.Challenge, SessionID: sess.ID}
-		SetChallenge(w, challenge)
 		m.setCookie(w, instruction.SessionIdentifier)
 
 		w.Header().Set("Content-Type", "application/json")
@@ -202,7 +202,9 @@ func (m *Manager) RefreshHandler() http.HandlerFunc {
 
 		_, _, err = ParseSessionResponse(r)
 		if err != nil {
-			http.Error(w, "invalid Secure-Session-Response: "+err.Error(), http.StatusBadRequest)
+			challenge := &protocol.Challenge{Value: sess.Challenge, SessionID: sess.ID}
+			SetChallenge(w, challenge)
+			http.Error(w, "Secure-Session-Challenge issued", http.StatusUnauthorized)
 			return
 		}
 
@@ -228,8 +230,6 @@ func (m *Manager) RefreshHandler() http.HandlerFunc {
 		}
 
 		instruction := m.makeInstruction(sess)
-		challenge := &protocol.Challenge{Value: sess.Challenge, SessionID: sess.ID}
-		SetChallenge(w, challenge)
 		m.setCookie(w, sessionID)
 
 		w.Header().Set("Content-Type", "application/json")
