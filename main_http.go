@@ -23,6 +23,7 @@ func runHTTPServer() {
 		SessionTTL: 0,
 		Secure:     true,
 		Logger:     logger,
+		OnEvent:    addEvent,
 	})
 
 	// --- Login endpoint ---

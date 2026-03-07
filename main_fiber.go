@@ -19,10 +19,11 @@ func runFiberServer() {
 	dbscManager := dbscfiber.New(dbscfiber.Config{
 		Store:      store, // use the global store from main.go
 		CookieName: "session_id",
-		CookieTTL:  1 * time.Minute,
+		CookieTTL:  5 * time.Minute,
 		SessionTTL: 0,
 		Secure:     true,
 		Logger:     logger,
+		OnEvent:    addEvent,
 	})
 
 	// --- Login endpoint ---

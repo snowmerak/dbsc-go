@@ -22,9 +22,10 @@ type Config struct {
 	CookieDomain string
 	Secure       bool
 	SameSite     http.SameSite
-	CookieTTL    time.Duration // Time-to-live for the browser cookie
-	SessionTTL   time.Duration // Time-to-live for the server session. 0 = Infinite.
-	Logger       *slog.Logger  // Optional
+	CookieTTL    time.Duration                             // Time-to-live for the browser cookie
+	SessionTTL   time.Duration                             // Time-to-live for the server session. 0 = Infinite.
+	Logger       *slog.Logger                              // Optional
+	OnEvent      func(typ, user, sessionID, detail string) // Optional callback for UI events
 }
 
 // Manager is the fully autonomous DBSC handler for net/http.
@@ -148,6 +149,16 @@ func (m *Manager) RegisterHandler() http.HandlerFunc {
 		if m.cfg.Logger != nil {
 			m.cfg.Logger.Info("DBSC Device Registered", "user", sess.UserID, "session", sess.ID)
 		}
+		if m.cfg.OnEvent != nil {
+			jwkStr := ""
+			if len(proof.Header.JWK) > 0 {
+				jwkStr = string(proof.Header.JWK)
+				if len(jwkStr) > 60 {
+					jwkStr = jwkStr[:60] + "..."
+				}
+			}
+			m.cfg.OnEvent("REGISTER", sess.UserID, sess.ID, fmt.Sprintf("alg=%s jwk=%s", proof.Header.Algorithm, jwkStr))
+		}
 
 		instruction := m.makeInstruction(sess)
 		challenge := &protocol.Challenge{Value: sess.Challenge, SessionID: sess.ID}
@@ -211,6 +222,9 @@ func (m *Manager) RefreshHandler() http.HandlerFunc {
 
 		if m.cfg.Logger != nil {
 			m.cfg.Logger.Info("DBSC Session Refreshed", "user", sess.UserID, "session", sess.ID)
+		}
+		if m.cfg.OnEvent != nil {
+			m.cfg.OnEvent("REFRESH", sess.UserID, sess.ID, "session extended")
 		}
 
 		instruction := m.makeInstruction(sess)

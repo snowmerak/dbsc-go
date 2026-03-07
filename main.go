@@ -11,7 +11,7 @@ import (
 	"github.com/snowmerak/dbsc-go/lib/session/inmemory"
 )
 
-const addr = ":8445"
+const addr = ":8446"
 
 // --- Mock User Database ---
 
