@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"log/slog"
 	"strconv"
 
 	"github.com/gofiber/fiber/v3"
@@ -15,6 +16,7 @@ import (
 )
 
 func runFiberServer() {
+	logger := slog.Default()
 	app := fiber.New(fiber.Config{})
 
 	// --- Login endpoint ---
@@ -69,13 +71,15 @@ func runFiberServer() {
 		return sess.UserID, nil
 	}
 
-	// --- DBSC Registration endpoint ---
+	// --- DBSC Registration endpoint (with logging) ---
 	app.Post("/dbsc/register",
-		dbscfiber.RegistrationHandler(identifyFromCookie, handleRegistration))
+		dbscfiber.RegistrationHandler(identifyFromCookie,
+			dbscfiber.WithRegistrationLogging(logger, handleRegistration)))
 
-	// --- DBSC Refresh endpoint ---
+	// --- DBSC Refresh endpoint (with logging) ---
 	app.Post("/dbsc/refresh",
-		dbscfiber.RefreshHandler(identifyFromCookie, handleRefresh))
+		dbscfiber.RefreshHandler(identifyFromCookie,
+			dbscfiber.WithRefreshLogging(logger, handleRefresh)))
 
 	// --- Event log API ---
 	app.Get("/api/events", func(c fiber.Ctx) error {

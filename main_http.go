@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"log/slog"
 	"net/http"
 	"strconv"
 
@@ -15,6 +16,7 @@ import (
 )
 
 func runHTTPServer() {
+	logger := slog.Default()
 	mux := http.NewServeMux()
 
 	// --- Login endpoint ---
@@ -73,13 +75,15 @@ func runHTTPServer() {
 		return sess.UserID, nil
 	}
 
-	// --- DBSC Registration endpoint ---
+	// --- DBSC Registration endpoint (with logging) ---
 	mux.Handle("POST /dbsc/register",
-		dbschttp.RegistrationHandler(identifyFromCookie, handleRegistration))
+		dbschttp.RegistrationHandler(identifyFromCookie,
+			dbschttp.WithRegistrationLogging(logger, handleRegistration)))
 
-	// --- DBSC Refresh endpoint ---
+	// --- DBSC Refresh endpoint (with logging) ---
 	mux.Handle("POST /dbsc/refresh",
-		dbschttp.RefreshHandler(identifyFromCookie, handleRefresh))
+		dbschttp.RefreshHandler(identifyFromCookie,
+			dbschttp.WithRefreshLogging(logger, handleRefresh)))
 
 	// --- Event log API ---
 	mux.HandleFunc("GET /api/events", func(w http.ResponseWriter, r *http.Request) {
