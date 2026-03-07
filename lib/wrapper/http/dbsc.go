@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -124,9 +125,9 @@ func (m *Manager) RegisterHandler() http.HandlerFunc {
 
 		proof, _, err := ParseSessionResponse(r)
 		if err != nil {
-			challenge := &protocol.Challenge{Value: sess.Challenge, SessionID: sess.ID}
+			challenge := &protocol.Challenge{Value: sess.Challenge} // No ID to avoid Chrome strict match errors
 			SetChallenge(w, challenge)
-			http.Error(w, "Secure-Session-Challenge issued", http.StatusUnauthorized)
+			http.Error(w, "Secure-Session-Challenge issued", http.StatusForbidden)
 			return
 		}
 
@@ -163,6 +164,8 @@ func (m *Manager) RegisterHandler() http.HandlerFunc {
 		}
 
 		instruction := m.makeInstruction(sess)
+		challenge := &protocol.Challenge{Value: sess.Challenge} // Pre-cache the next challenge without session ID
+		SetChallenge(w, challenge)
 		m.setCookie(w, instruction.SessionIdentifier)
 
 		w.Header().Set("Content-Type", "application/json")
@@ -202,9 +205,12 @@ func (m *Manager) RefreshHandler() http.HandlerFunc {
 
 		_, _, err = ParseSessionResponse(r)
 		if err != nil {
-			challenge := &protocol.Challenge{Value: sess.Challenge, SessionID: sess.ID}
+			log.Printf("[Refresh] Proof parsing failed! Error: %v", err)
+			log.Printf("[Refresh] Incoming Secure-Session-Response header: %s", r.Header.Get("Secure-Session-Response"))
+
+			challenge := &protocol.Challenge{Value: sess.Challenge} // No ID to avoid Chrome strict match errors
 			SetChallenge(w, challenge)
-			http.Error(w, "Secure-Session-Challenge issued", http.StatusUnauthorized)
+			http.Error(w, "Secure-Session-Challenge issued", http.StatusForbidden)
 			return
 		}
 
@@ -230,6 +236,8 @@ func (m *Manager) RefreshHandler() http.HandlerFunc {
 		}
 
 		instruction := m.makeInstruction(sess)
+		challenge := &protocol.Challenge{Value: sess.Challenge} // Pre-cache the next challenge without session ID
+		SetChallenge(w, challenge)
 		m.setCookie(w, sessionID)
 
 		w.Header().Set("Content-Type", "application/json")
@@ -258,7 +266,7 @@ func (m *Manager) makeInstruction(sess *session.Session) *protocol.SessionInstru
 		RefreshURL:        "/dbsc/refresh",
 		Scope:             &protocol.SessionScope{IncludeSite: false},
 		Credentials: []protocol.SessionCredential{
-			{Type: "cookie", Name: m.cfg.CookieName, Attributes: fmt.Sprintf("Secure; HttpOnly; SameSite=%s", sameSiteToString(m.cfg.SameSite))},
+			{Type: "cookie", Name: m.cfg.CookieName, Attributes: fmt.Sprintf("Path=%s; Secure; HttpOnly; SameSite=%s", m.cfg.CookiePath, sameSiteToString(m.cfg.SameSite))},
 		},
 	}
 }

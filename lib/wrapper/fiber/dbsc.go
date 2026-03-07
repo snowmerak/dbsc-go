@@ -116,9 +116,9 @@ func (m *Manager) RegisterHandler() fiber.Handler {
 
 		proof, _, err := ParseSessionResponse(c)
 		if err != nil {
-			challenge := &protocol.Challenge{Value: sess.Challenge, SessionID: sess.ID}
+			challenge := &protocol.Challenge{Value: sess.Challenge} // No ID to avoid Chrome strict match errors
 			SetChallenge(c, challenge)
-			return c.Status(fiber.StatusUnauthorized).SendString("Secure-Session-Challenge issued")
+			return c.Status(fiber.StatusForbidden).SendString("Secure-Session-Challenge issued")
 		}
 
 		// Bind keys to session.
@@ -153,6 +153,8 @@ func (m *Manager) RegisterHandler() fiber.Handler {
 		}
 
 		instruction := m.makeInstruction(sess)
+		challenge := &protocol.Challenge{Value: sess.Challenge} // Pre-cache the next challenge without session ID
+		SetChallenge(c, challenge)
 		m.setCookie(c, instruction.SessionIdentifier)
 
 		return c.JSON(instruction)
@@ -181,9 +183,13 @@ func (m *Manager) RefreshHandler() fiber.Handler {
 
 		_, _, err = ParseSessionResponse(c)
 		if err != nil {
-			challenge := &protocol.Challenge{Value: sess.Challenge, SessionID: sess.ID}
+			log.Printf("[Refresh] Proof parsing failed! Error: %v", err)
+			log.Printf("[Refresh] Incoming Secure-Session-Response header: '%s'", c.Get("Secure-Session-Response"))
+			log.Printf("[Refresh] All Request Headers: %s", c.Request().Header.String())
+
+			challenge := &protocol.Challenge{Value: sess.Challenge} // No ID to avoid Chrome strict match errors
 			SetChallenge(c, challenge)
-			return c.Status(fiber.StatusUnauthorized).SendString("Secure-Session-Challenge issued")
+			return c.Status(fiber.StatusForbidden).SendString("Secure-Session-Challenge issued")
 		}
 
 		sess.Challenge = generateChallenge()
@@ -207,6 +213,8 @@ func (m *Manager) RefreshHandler() fiber.Handler {
 		}
 
 		instruction := m.makeInstruction(sess)
+		challenge := &protocol.Challenge{Value: sess.Challenge} // Pre-cache the next challenge without session ID
+		SetChallenge(c, challenge)
 		m.setCookie(c, sessionID)
 
 		log.Printf("instruct: %v", instruction)
@@ -221,7 +229,7 @@ func (m *Manager) makeInstruction(sess *session.Session) *protocol.SessionInstru
 		RefreshURL:        "/dbsc/refresh",
 		Scope:             &protocol.SessionScope{IncludeSite: false},
 		Credentials: []protocol.SessionCredential{
-			{Type: "cookie", Name: m.cfg.CookieName, Attributes: fmt.Sprintf("Secure; HttpOnly; SameSite=%s", m.cfg.SameSite)},
+			{Type: "cookie", Name: m.cfg.CookieName, Attributes: fmt.Sprintf("Path=%s; Secure; HttpOnly; SameSite=%s", m.cfg.CookiePath, m.cfg.SameSite)},
 		},
 	}
 }
