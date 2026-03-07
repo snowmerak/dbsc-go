@@ -1,24 +1,28 @@
-//go:build ignore
-
 package main
 
 import (
 	"encoding/json"
-	"errors"
-	"fmt"
 	"log"
 	"log/slog"
 	"net/http"
 	"strconv"
 	"time"
 
-	"github.com/snowmerak/dbsc-go/lib/protocol"
 	dbschttp "github.com/snowmerak/dbsc-go/lib/wrapper/http"
 )
 
 func runHTTPServer() {
 	logger := slog.Default()
 	mux := http.NewServeMux()
+
+	// Initialize the DBSC Manager
+	dbscManager := dbschttp.New(dbschttp.Config{
+		Store:      store, // use the global store from main.go
+		CookieName: "session_id",
+		SessionTTL: 24 * time.Hour,
+		Secure:     true,
+		Logger:     logger,
+	})
 
 	// --- Login endpoint ---
 	mux.HandleFunc("POST /login", func(w http.ResponseWriter, r *http.Request) {
@@ -31,30 +35,14 @@ func runHTTPServer() {
 			return
 		}
 
-		sess, err := createLoginSession(r.Context(), username)
+		// InitiateSession handles creating the session, setting the cookie, and setting registration header.
+		sess, err := dbscManager.InitiateSession(w, r, username)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
 
-		// Set session cookie.
-		http.SetCookie(w, &http.Cookie{
-			Name:     "session_id",
-			Value:    sess.ID,
-			Path:     "/",
-			Secure:   true,
-			HttpOnly: true,
-			SameSite: http.SameSiteLaxMode,
-			MaxAge:   60,
-		})
-
-		// Send Secure-Session-Registration header to initiate DBSC.
-		reg := &protocol.Registration{
-			Algorithms: []protocol.Algorithm{protocol.AlgorithmES256, protocol.AlgorithmRS256},
-			Path:       "/dbsc/register",
-			Challenge:  sess.Challenge,
-		}
-		dbschttp.SetRegistration(w, reg)
+		addEvent("LOGIN", username, sess.ID, "login successful")
 
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
@@ -64,28 +52,11 @@ func runHTTPServer() {
 		})
 	})
 
-	// --- Identify user from session cookie ---
-	identifyFromCookie := func(r *http.Request) (string, error) {
-		cookie, err := r.Cookie("session_id")
-		if err != nil {
-			return "", errors.New("missing session_id cookie")
-		}
-		sess, err := store.Get(r.Context(), cookie.Value)
-		if err != nil {
-			return "", fmt.Errorf("invalid session: %w", err)
-		}
-		return sess.UserID, nil
-	}
-
-	// --- DBSC Registration endpoint (with logging) ---
-	mux.Handle("POST /dbsc/register",
-		dbschttp.RegistrationHandler(identifyFromCookie,
-			dbschttp.WithRegistrationLogging(logger, handleRegistration)))
-
-	// --- DBSC Refresh endpoint (with logging) ---
-	mux.Handle("POST /dbsc/refresh",
-		dbschttp.RefreshHandler(identifyFromCookie,
-			dbschttp.WithRefreshLogging(logger, handleRefresh)))
+	// --- DBSC Endpoints ---
+	// The Manager automatically handles cookie extraction, session validation,
+	// proof binding, and challenge/TTL renewal.
+	mux.HandleFunc("POST /dbsc/register", dbscManager.RegisterHandler())
+	mux.HandleFunc("POST /dbsc/refresh", dbscManager.RefreshHandler())
 
 	// --- Event log API ---
 	mux.HandleFunc("GET /api/events", func(w http.ResponseWriter, r *http.Request) {
@@ -112,16 +83,22 @@ func runHTTPServer() {
 		})
 	})
 
-	// --- Protected resource (triggers DBSC refresh when cookie expired) ---
+	// --- Protected resource ---
 	mux.HandleFunc("GET /api/me", func(w http.ResponseWriter, r *http.Request) {
-		userID, err := identifyFromCookie(r)
-		if err != nil {
-			http.Error(w, "unauthorized: "+err.Error(), http.StatusUnauthorized)
+		cookie, err := r.Cookie("session_id")
+		if err != nil || cookie.Value == "" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
+		sess, err := store.Get(r.Context(), cookie.Value)
+		if err != nil {
+			http.Error(w, "invalid session", http.StatusUnauthorized)
+			return
+		}
+
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]string{
-			"user": userID,
+			"user": sess.UserID,
 			"time": time.Now().Format("15:04:05"),
 		})
 	})
@@ -129,7 +106,6 @@ func runHTTPServer() {
 	// --- Serve static files (test UI) ---
 	mux.Handle("GET /", http.FileServer(http.Dir("static")))
 
-	addr := ":8443"
 	log.Printf("[net/http] DBSC example server starting on https://test.dbsc.mk%s", addr)
 
 	if err := http.ListenAndServeTLS(addr, certFile, keyFile, mux); err != nil {

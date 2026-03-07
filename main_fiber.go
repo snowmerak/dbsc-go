@@ -1,24 +1,28 @@
-//go:build ignore
-
 package main
 
 import (
 	"crypto/tls"
-	"errors"
-	"fmt"
 	"log"
 	"log/slog"
 	"strconv"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
-	"github.com/snowmerak/dbsc-go/lib/protocol"
 	dbscfiber "github.com/snowmerak/dbsc-go/lib/wrapper/fiber"
 )
 
 func runFiberServer() {
 	logger := slog.Default()
 	app := fiber.New(fiber.Config{})
+
+	// Initialize the DBSC Manager
+	dbscManager := dbscfiber.New(dbscfiber.Config{
+		Store:      store, // use the global store from main.go
+		CookieName: "session_id",
+		SessionTTL: 24 * time.Hour,
+		Secure:     true,
+		Logger:     logger,
+	})
 
 	// --- Login endpoint ---
 	app.Post("/login", func(c fiber.Ctx) error {
@@ -30,29 +34,13 @@ func runFiberServer() {
 			return fiber.NewError(fiber.StatusUnauthorized, "invalid credentials")
 		}
 
-		sess, err := createLoginSession(c.Context(), username)
+		// InitiateSession handles creating the session, setting the cookie, and setting registration header.
+		sess, err := dbscManager.InitiateSession(c, username)
 		if err != nil {
 			return fiber.NewError(fiber.StatusInternalServerError, err.Error())
 		}
 
-		// Set session cookie.
-		c.Cookie(&fiber.Cookie{
-			Name:     "session_id",
-			Value:    sess.ID,
-			Path:     "/",
-			Secure:   true,
-			HTTPOnly: true,
-			SameSite: "Lax",
-			MaxAge:   60,
-		})
-
-		// Send Secure-Session-Registration header to initiate DBSC.
-		reg := &protocol.Registration{
-			Algorithms: []protocol.Algorithm{protocol.AlgorithmES256, protocol.AlgorithmRS256},
-			Path:       "/dbsc/register",
-			Challenge:  sess.Challenge,
-		}
-		dbscfiber.SetRegistration(c, reg)
+		addEvent("LOGIN", username, sess.ID, "login successful")
 
 		return c.JSON(fiber.Map{
 			"message":    "login successful",
@@ -60,28 +48,11 @@ func runFiberServer() {
 		})
 	})
 
-	// --- Identify user from session cookie ---
-	identifyFromCookie := func(c fiber.Ctx) (string, error) {
-		sessionID := c.Cookies("session_id")
-		if sessionID == "" {
-			return "", errors.New("missing session_id cookie")
-		}
-		sess, err := store.Get(c.Context(), sessionID)
-		if err != nil {
-			return "", fmt.Errorf("invalid session: %w", err)
-		}
-		return sess.UserID, nil
-	}
-
-	// --- DBSC Registration endpoint (with logging) ---
-	app.Post("/dbsc/register",
-		dbscfiber.RegistrationHandler(identifyFromCookie,
-			dbscfiber.WithRegistrationLogging(logger, handleRegistration)))
-
-	// --- DBSC Refresh endpoint (with logging) ---
-	app.Post("/dbsc/refresh",
-		dbscfiber.RefreshHandler(identifyFromCookie,
-			dbscfiber.WithRefreshLogging(logger, handleRefresh)))
+	// --- DBSC Endpoints ---
+	// The Manager automatically handles cookie extraction, session validation,
+	// proof binding, and challenge/TTL renewal.
+	app.Post("/dbsc/register", dbscManager.RegisterHandler())
+	app.Post("/dbsc/refresh", dbscManager.RefreshHandler())
 
 	// --- Event log API ---
 	app.Get("/api/events", func(c fiber.Ctx) error {
@@ -102,14 +73,18 @@ func runFiberServer() {
 		})
 	})
 
-	// --- Protected resource (triggers DBSC refresh when cookie expired) ---
+	// --- Protected resource ---
 	app.Get("/api/me", func(c fiber.Ctx) error {
-		userID, err := identifyFromCookie(c)
+		sessionID := c.Cookies("session_id")
+		if sessionID == "" {
+			return fiber.NewError(fiber.StatusUnauthorized, "missing session cookie")
+		}
+		sess, err := store.Get(c.Context(), sessionID)
 		if err != nil {
-			return fiber.NewError(fiber.StatusUnauthorized, "unauthorized: "+err.Error())
+			return fiber.NewError(fiber.StatusUnauthorized, "invalid session")
 		}
 		return c.JSON(fiber.Map{
-			"user": userID,
+			"user": sess.UserID,
 			"time": time.Now().Format("15:04:05"),
 		})
 	})
@@ -129,7 +104,6 @@ func runFiberServer() {
 		Certificates: []tls.Certificate{cert},
 	}
 
-	addr := ":8443"
 	log.Printf("[fiber] DBSC example server starting on https://test.dbsc.mk%s", addr)
 
 	ln, err := tls.Listen("tcp", addr, tlsConfig)
