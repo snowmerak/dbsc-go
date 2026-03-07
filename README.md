@@ -117,7 +117,25 @@ go run . -mode http
 go run . -mode fiber
 ```
 
-Make sure you've enabled `chrome://flags/#enable-bound-session-credentials` if you are targeting early Chrome implementations.
+## Browser Requirements (Chrome Flags)
+
+To test DBSC locally, you must enable the following flags in `chrome://flags` (Available on Mac, Windows, Linux, and ChromeOS):
+
+- **Device Bound Session Credentials with software keys** (`#enable-bound-session-credentials-software-keys-for-manual-testing`)
+  - Set to: **Enabled**
+  - *Note: Enables mock software-backed keys for testing without requiring actual TPM hardware.*
+  
+- **Device Bound Session Credentials (Standard)** (`#enable-standard-device-bound-session-credentials`)
+  - Set to: **Enabled - For developers**
+  
+- **Device Bound Session Credentials (Standard) Persistence** (`#enable-standard-device-bound-session-persistence`)
+  - Set to: **Enabled**
+  
+- **Device Bound Session Credentials (Standard) - Federated Registrations** (`#enable-standard-device-bound-session-credentials-federated-sessions`)
+  - Set to: **Enabled - For developers**
+  
+- **Device Bound Session Credentials (Standard) DevTools Debugging** (`#enable-standard-device-bound-session-devtools-debugging`)
+  - Set to: **Enabled**
 
 ## References
 
