@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"log"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -205,9 +204,6 @@ func (m *Manager) RefreshHandler() http.HandlerFunc {
 
 		_, _, err = ParseSessionResponse(r)
 		if err != nil {
-			log.Printf("[Refresh] Proof parsing failed! Error: %v", err)
-			log.Printf("[Refresh] Incoming Secure-Session-Response header: %s", r.Header.Get("Secure-Session-Response"))
-
 			challenge := &protocol.Challenge{Value: sess.Challenge, SessionID: sess.ID} // Restore ID so Chrome knows which session this challenge is for
 			SetChallenge(w, challenge)
 			http.Error(w, "Secure-Session-Challenge issued", http.StatusForbidden)

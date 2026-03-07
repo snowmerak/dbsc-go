@@ -4,7 +4,6 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
-	"log"
 	"log/slog"
 	"strings"
 	"time"
@@ -183,10 +182,6 @@ func (m *Manager) RefreshHandler() fiber.Handler {
 
 		_, _, err = ParseSessionResponse(c)
 		if err != nil {
-			log.Printf("[Refresh] Proof parsing failed! Error: %v", err)
-			log.Printf("[Refresh] Incoming Secure-Session-Response header: '%s'", c.Get("Secure-Session-Response"))
-			log.Printf("[Refresh] All Request Headers: %s", c.Request().Header.String())
-
 			challenge := &protocol.Challenge{Value: sess.Challenge, SessionID: sess.ID} // Restore ID so Chrome knows which session this challenge is for
 			SetChallenge(c, challenge)
 			return c.Status(fiber.StatusForbidden).SendString("Secure-Session-Challenge issued")
@@ -217,7 +212,6 @@ func (m *Manager) RefreshHandler() fiber.Handler {
 		SetChallenge(c, challenge)
 		m.setCookie(c, sessionID)
 
-		log.Printf("instruct: %v", instruction)
 		return c.JSON(instruction)
 	}
 }

@@ -8,25 +8,18 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3"
-	fiberlogger "github.com/gofiber/fiber/v3/middleware/logger"
 	dbscfiber "github.com/snowmerak/dbsc-go/lib/wrapper/fiber"
 )
 
 func runFiberServer() {
 	logger := slog.Default()
 	app := fiber.New(fiber.Config{})
-	// Configure logger to skip /api/events spam
-	app.Use(fiberlogger.New(fiberlogger.Config{
-		Next: func(c fiber.Ctx) bool {
-			return c.Path() == "/api/events"
-		},
-	}))
 
 	// Initialize the DBSC Manager
 	dbscManager := dbscfiber.New(dbscfiber.Config{
 		Store:      store, // use the global store from main.go
 		CookieName: "session_id",
-		CookieTTL:  1 * time.Minute,
+		CookieTTL:  10 * time.Minute,
 		SessionTTL: 0,
 		Secure:     true,
 		Logger:     logger,
