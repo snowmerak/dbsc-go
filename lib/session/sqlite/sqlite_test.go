@@ -74,3 +74,24 @@ func TestCreatePrunesExpiredSessions(t *testing.T) {
 		t.Fatal("the expired row was retained after cleanup")
 	}
 }
+
+func TestCreateRejectsDuplicateID(t *testing.T) {
+	store, err := New(filepath.Join(t.TempDir(), "sessions.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	sess := &session.Session{ID: session.NewID(), UserID: "alice", Challenge: "initial"}
+	if err := store.Create(t.Context(), sess); err != nil {
+		t.Fatal(err)
+	}
+	duplicate := &session.Session{ID: sess.ID, UserID: "bob", Challenge: "replacement"}
+	if err := store.Create(t.Context(), duplicate); err != session.ErrSessionAlreadyExists {
+		t.Fatalf("duplicate create returned %v", err)
+	}
+	got, err := store.Get(t.Context(), sess.ID)
+	if err != nil || got.UserID != sess.UserID || got.Challenge != sess.Challenge {
+		t.Fatalf("session after duplicate create = %+v, %v", got, err)
+	}
+
+}

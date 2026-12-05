@@ -112,9 +112,11 @@ func VerifyAndRotate(ctx context.Context, store session.Store, current *session.
 		next.PublicKey = header.JWK
 		next.Algorithm = header.Algorithm
 	case session.StateBound:
-		if err := protocol.VerifyRefreshProof(token, current.Challenge, current.PublicKey, current.Algorithm); err != nil {
+		key, err := protocol.VerifyRefreshProofKey(token, current.Challenge, current.PublicKey, current.Algorithm)
+		if err != nil {
 			return current, "", ErrInvalidProof
 		}
+		next.PublicKey = key
 	default:
 		return nil, "", session.ErrSessionNotFound
 	}

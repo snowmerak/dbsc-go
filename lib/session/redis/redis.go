@@ -3,8 +3,10 @@ package redis
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/redis/rueidis"
@@ -27,61 +29,74 @@ func WithPrefix(prefix string) Option {
 
 // Store is a Redis-backed session store using rueidis.
 type Store struct {
-	client rueidis.Client
-	opts   options
+	client  rueidis.Client
+	opts    options
+	pruning atomic.Bool
 }
 
 // New creates a new Redis session Store.
 func New(client rueidis.Client, opts ...Option) *Store {
-	s := &Store{client: client}
+	s := &Store{client: client, opts: options{prefix: "dbsc"}}
 	for _, opt := range opts {
 		opt(&s.opts)
+	}
+	if s.opts.prefix == "" {
+		s.opts.prefix = "dbsc"
 	}
 	return s
 }
 
 func (s *Store) sessionKey(id string) string {
-	prefix := s.opts.prefix
-	if prefix == "" {
-		prefix = "dbsc"
-	}
-	return prefix + ":session:" + id
+	return s.opts.prefix + ":session:" + id
 }
 
 func (s *Store) userKey(userID string) string {
-	prefix := s.opts.prefix
-	if prefix == "" {
-		prefix = "dbsc"
-	}
-	return prefix + ":user:" + userID
+	return s.opts.prefix + ":user:" + userID
 }
 
-// Create persists a new session to Redis.
+var deleteUnindexedSession = rueidis.NewLuaScriptNoSha(`
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+	return redis.call("DEL", KEYS[1])
+end
+return 0
+`)
+
+// Create persists a new session to Redis without replacing an existing ID.
 func (s *Store) Create(ctx context.Context, sess *session.Session) error {
 	data, err := json.Marshal(sess)
 	if err != nil {
 		return fmt.Errorf("redis session create: marshal: %w", err)
 	}
-
 	key := s.sessionKey(sess.ID)
-
-	cmds := make([]rueidis.Completed, 0, 3)
-
+	set := s.client.B().Set().Key(key).Value(string(data)).Nx()
+	var cmd rueidis.Completed
 	if sess.ExpiresAt != nil {
 		ttl := max(time.Until(*sess.ExpiresAt), time.Millisecond)
-		cmds = append(cmds, s.client.B().Set().Key(key).Value(string(data)).Px(ttl).Build())
+		cmd = set.Px(ttl).Build()
 	} else {
-		cmds = append(cmds, s.client.B().Set().Key(key).Value(string(data)).Build())
+		cmd = set.Build()
 	}
-
-	cmds = append(cmds, s.client.B().Sadd().Key(s.userKey(sess.UserID)).Member(sess.ID).Build())
-
-	for _, resp := range s.client.DoMulti(ctx, cmds...) {
-		if err := resp.Error(); err != nil {
-			return fmt.Errorf("redis session create: %w", err)
+	if err := s.client.Do(ctx, cmd).Error(); err != nil {
+		if rueidis.IsRedisNil(err) {
+			return session.ErrSessionAlreadyExists
 		}
+		return fmt.Errorf("redis session create: %w", err)
 	}
 
+	if err := s.indexSession(ctx, sess); err != nil {
+		// Do not remove a session that has changed since this create.
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		defer cancel()
+		deleted, rollbackErr := deleteUnindexedSession.Exec(cleanup, s.client, []string{key}, []string{string(data)}).AsInt64()
+		if rollbackErr == nil && deleted == 1 {
+			rollbackErr = s.removeStaleMember(cleanup, indexMember{ID: sess.ID, UserID: sess.UserID})
+		}
+		if rollbackErr != nil {
+			err = errors.Join(err, fmt.Errorf("redis session create rollback: %w", rollbackErr))
+		}
+		return err
+	}
+	s.pruneInBackground()
 	return nil
 }
 
@@ -193,6 +208,9 @@ func (s *Store) writeIfChallenge(ctx context.Context, script *rueidis.Lua, expec
 	data, err := json.Marshal(sess)
 	if err != nil {
 		return fmt.Errorf("redis session update: marshal: %w", err)
+	}
+	if err := s.trackExpiry(ctx, sess); err != nil {
+		return err
 	}
 	result, err := script.Exec(ctx, s.client, []string{s.sessionKey(sess.ID)},
 		[]string{expected, string(data), expiry, sess.UserID}).AsInt64()

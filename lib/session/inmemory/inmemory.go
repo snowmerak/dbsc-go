@@ -24,7 +24,9 @@ func New() *Store {
 // Create persists a new session in memory.
 func (s *Store) Create(_ context.Context, sess *session.Session) error {
 	s.pruneExpired(time.Now())
-	s.sessions.Store(sess.ID, clone(sess))
+	if _, exists := s.sessions.LoadOrStore(sess.ID, clone(sess)); exists {
+		return session.ErrSessionAlreadyExists
+	}
 	return nil
 }
 

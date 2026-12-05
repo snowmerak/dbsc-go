@@ -101,15 +101,23 @@ func (s *Store) Create(ctx context.Context, sess *session.Session) error {
 		expiresAt = &t
 	}
 
-	_, err = s.db.ExecContext(ctx,
+	result, err := s.db.ExecContext(ctx,
 		`INSERT INTO sessions (id, user_id, state, public_key, algorithm, challenge, challenge_expires_at, cookie, expires_at, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(id) DO NOTHING`,
 		sess.ID, sess.UserID, string(sess.State),
 		publicKey, sess.Algorithm, sess.Challenge, challengeDeadline(sess), string(cookie),
 		expiresAt, sess.CreatedAt.UTC().Format(time.RFC3339),
 	)
 	if err != nil {
 		return fmt.Errorf("sqlite session create: %w", err)
+	}
+	added, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("sqlite session create: rows affected: %w", err)
+	}
+	if added == 0 {
+		return session.ErrSessionAlreadyExists
 	}
 	return nil
 }

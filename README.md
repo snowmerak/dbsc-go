@@ -31,6 +31,10 @@ Use `GetSession` on protected requests to check the cookie's origin and deadline
 
 Existing sessions require a new sign-in. SQLite adds the cookie and challenge deadline fields when opening an existing database. Custom stores must implement `UpdateIfChallenge` as an atomic comparison and update. Ordinary `Update` calls must also compare the stored challenge with the challenge in the supplied session. Both update operations must reject changes to the session owner.
 
+The built-in stores return `session.ErrSessionAlreadyExists` when `Create` is given an ID already in use. Registration rejects private JWK parameters and stores only the public key fields it needs for verification. A verified refresh also reduces older stored JWKs to those public fields.
+
+When upgrading a Redis namespace from an older store, call `store.RebuildUserIndex(ctx)` before relying on user-wide session revocation. It scans the configured namespace, rebuilds memberships from live session records, and removes stale entries. You can rerun it after an interruption. New finite sessions queue index cleanup. The store processes a bounded batch after successful creation, and applications with idle periods can call `store.PruneExpiredIndexes(ctx)` from a maintenance loop to clean up during those periods.
+
 ## Usage Example
 
 Initialize the DBSC Manager and inject it into your application logic:

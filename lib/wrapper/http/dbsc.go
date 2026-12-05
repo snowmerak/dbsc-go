@@ -141,16 +141,7 @@ func (m *Manager) RegisterHandler() http.HandlerFunc {
 		if m.cfg.Logger != nil {
 			m.cfg.Logger.Info("DBSC Device Registered", "user", sess.UserID, "session", sess.ID)
 		}
-		if m.cfg.OnEvent != nil {
-			jwkStr := ""
-			if len(sess.PublicKey) > 0 {
-				jwkStr = string(sess.PublicKey)
-				if len(jwkStr) > 60 {
-					jwkStr = jwkStr[:60] + "..."
-				}
-			}
-			m.events.Notify("REGISTER", sess.UserID, sess.ID, fmt.Sprintf("alg=%s jwk=%s", sess.Algorithm, jwkStr))
-		}
+		m.events.Notify("REGISTER", sess.UserID, sess.ID, "alg="+sess.Algorithm)
 
 		instruction := m.makeInstruction(sess)
 		m.setCookie(w, cookie)

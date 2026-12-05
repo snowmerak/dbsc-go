@@ -16,11 +16,13 @@ func TestRS256Proof(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	jwk, err := json.Marshal(map[string]string{
+	keyFields := map[string]string{
 		"kty": "RSA",
 		"n":   base64.RawURLEncoding.EncodeToString(key.N.Bytes()),
 		"e":   base64.RawURLEncoding.EncodeToString(big.NewInt(int64(key.E)).Bytes()),
-	})
+		"kid": "test metadata",
+	}
+	jwk, err := json.Marshal(keyFields)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,10 +48,37 @@ func TestRS256Proof(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var registered map[string]string
+	if err := json.Unmarshal(header.JWK, &registered); err != nil {
+		t.Fatal(err)
+	}
+	if len(registered) != 3 || registered["kty"] != keyFields["kty"] ||
+		registered["n"] != keyFields["n"] || registered["e"] != keyFields["e"] {
+		t.Fatal("registered JWK contains fields other than the RSA public key")
+	}
+
+	keyFields["d"] = "test private field"
+	legacyJWK, err := json.Marshal(keyFields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof.Header.JWK = legacyJWK
+	privateUnsigned, privateSignature := sign(proof)
+	if _, err := VerifyRegistrationProof(privateUnsigned+"."+privateSignature, proof.Payload.Challenge); err == nil {
+		t.Fatal("registration accepted a private JWK field")
+	}
+
 	proof.Header.JWK = nil
 	refresh, refreshSignature := sign(proof)
 	if err := VerifyRefreshProof(refresh+"."+refreshSignature, proof.Payload.Challenge, header.JWK, header.Algorithm); err != nil {
 		t.Fatal(err)
+	}
+	cleaned, err := VerifyRefreshProofKey(refresh+"."+refreshSignature, proof.Payload.Challenge, legacyJWK, header.Algorithm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(cleaned) != string(header.JWK) {
+		t.Fatal("verified refresh did not reduce the legacy JWK to the public key")
 	}
 	if err := VerifyRefreshProof(refresh+"."+signature, proof.Payload.Challenge, header.JWK, header.Algorithm); err == nil {
 		t.Fatal("valid signature accepted over different signed bytes")

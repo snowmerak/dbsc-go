@@ -12,6 +12,9 @@ import (
 // ErrSessionNotFound is returned when a session is not found in the store.
 var ErrSessionNotFound = errors.New("session: not found")
 
+// ErrSessionAlreadyExists is returned when Create encounters an existing session ID.
+var ErrSessionAlreadyExists = errors.New("session: already exists")
+
 // ErrChallengeChanged is returned when a DBSC challenge was already replaced.
 var ErrChallengeChanged = errors.New("session: challenge changed")
 
@@ -77,7 +80,7 @@ func (s *Session) IsBound() bool {
 
 // Store is the interface for session persistence backends.
 type Store interface {
-	// Create persists a new session.
+	// Create persists a new session. Return ErrSessionAlreadyExists on an ID collision.
 	Create(ctx context.Context, session *Session) error
 
 	// Get retrieves a session by its ID.
