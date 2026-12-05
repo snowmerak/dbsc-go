@@ -84,7 +84,9 @@ type Store interface {
 	// GetByUserID retrieves all sessions belonging to a user.
 	GetByUserID(ctx context.Context, userID string) ([]*Session, error)
 
-	// Update updates an existing session.
+	// Update replaces an unexpired session only if the stored challenge still
+	// matches session.Challenge. Return ErrChallengeChanged on a mismatch.
+	// To replace the challenge itself, use UpdateIfChallenge.
 	Update(ctx context.Context, session *Session) error
 
 	// UpdateIfChallenge replaces an unexpired session atomically if its challenge

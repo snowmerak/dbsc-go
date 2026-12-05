@@ -30,6 +30,9 @@ type Lifetimes struct {
 // DefaultChallengeTTL is the lifetime of a server-issued challenge by default.
 const DefaultChallengeTTL = 2 * time.Minute
 
+// Browsers start Max-Age on receipt and store it in whole seconds.
+const cookieDeliveryAllowance = 2 * time.Second
+
 // RequestOrigin derives the HTTPS origin from the connection and request host.
 // The Origin header is optional on browser-generated requests.
 func RequestOrigin(tls bool, host, requestOrigin string) (string, error) {
@@ -157,7 +160,7 @@ func issueCookie(sess *session.Session, origin string, now time.Time, ttls Lifet
 	sess.Cookie = &session.CookieCredential{
 		Origin:    origin,
 		Digest:    sha256.Sum256([]byte(cookie)),
-		ExpiresAt: now.Add(ttls.Cookie),
+		ExpiresAt: now.Add(ttls.Cookie).Add(cookieDeliveryAllowance),
 	}
 	sess.ExpiresAt = nil
 	if ttls.Session > 0 {

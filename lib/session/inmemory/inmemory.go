@@ -63,17 +63,13 @@ func (s *Store) GetByUserID(_ context.Context, userID string) ([]*session.Sessio
 	return result, nil
 }
 
-// Update replaces an existing session in memory.
-func (s *Store) Update(_ context.Context, sess *session.Session) error {
-	return s.update(sess, nil)
+// Update replaces a session if its challenge has not changed since it was read.
+func (s *Store) Update(ctx context.Context, sess *session.Session) error {
+	return s.UpdateIfChallenge(ctx, sess.Challenge, sess)
 }
 
 // UpdateIfChallenge atomically verifies and replaces the current challenge.
-func (s *Store) UpdateIfChallenge(_ context.Context, expected string, sess *session.Session) error {
-	return s.update(sess, &expected)
-}
-
-func (s *Store) update(next *session.Session, expected *string) error {
+func (s *Store) UpdateIfChallenge(_ context.Context, expected string, next *session.Session) error {
 	for {
 		raw, ok := s.sessions.Load(next.ID)
 		if !ok {
@@ -83,7 +79,7 @@ func (s *Store) update(next *session.Session, expected *string) error {
 		if current.ExpiresAt != nil && !time.Now().Before(*current.ExpiresAt) {
 			return session.ErrSessionNotFound
 		}
-		if expected != nil && current.Challenge != *expected {
+		if current.Challenge != expected {
 			return session.ErrChallengeChanged
 		}
 		if s.sessions.CompareAndSwap(next.ID, current, clone(next)) {

@@ -258,6 +258,17 @@ func checkSessionCredentials(t *testing.T, store session.Store, origin string, s
 	}
 	expectStatus(t, request(http.MethodGet, "/me", "", "", &http.Cookie{Name: refreshed.Name, Value: id}), http.StatusUnauthorized)
 
+	// An application can hold a snapshot while the browser rotates its cookie.
+	stale := challenge(request(http.MethodPost, "/dbsc/refresh", id, "", nil))
+	freshProof := signProof(t, device, stale.Challenge, false)
+	rotated := issuedCookie(t, request(http.MethodPost, "/dbsc/refresh", id, freshProof, nil))
+	stale.UserID = "updated by the application"
+	if err := store.Update(t.Context(), stale); err != session.ErrChallengeChanged {
+		t.Fatalf("update with a stale session snapshot returned %v", err)
+	}
+	expectStatus(t, request(http.MethodGet, "/me", "", "", refreshed), http.StatusUnauthorized)
+	expectStatus(t, request(http.MethodGet, "/me", "", "", rotated), http.StatusNoContent)
+
 	next := load(id)
 	next.Challenge = "new challenge"
 	if err := store.UpdateIfChallenge(t.Context(), bound.Challenge, next); err != session.ErrChallengeChanged {

@@ -165,17 +165,13 @@ func (s *Store) GetByUserID(ctx context.Context, userID string) ([]*session.Sess
 	return sessions, rows.Err()
 }
 
-// Update updates an existing session.
+// Update replaces a session if its challenge has not changed since it was read.
 func (s *Store) Update(ctx context.Context, sess *session.Session) error {
-	return s.update(ctx, sess, nil)
+	return s.UpdateIfChallenge(ctx, sess.Challenge, sess)
 }
 
 // UpdateIfChallenge atomically verifies and replaces the current challenge.
 func (s *Store) UpdateIfChallenge(ctx context.Context, expected string, sess *session.Session) error {
-	return s.update(ctx, sess, &expected)
-}
-
-func (s *Store) update(ctx context.Context, sess *session.Session, expected *string) error {
 	cookie, err := json.Marshal(sess.Cookie)
 	if err != nil {
 		return fmt.Errorf("sqlite session cookie: %w", err)
@@ -186,15 +182,13 @@ func (s *Store) update(ctx context.Context, sess *session.Session, expected *str
 		expiresAt = &value
 	}
 
-	query := `UPDATE sessions SET user_id=?, state=?, public_key=?, algorithm=?, challenge=?, challenge_expires_at=?, cookie=?, expires_at=? WHERE id=?`
-	args := []any{sess.UserID, string(sess.State), nullableJSON(sess.PublicKey),
-		sess.Algorithm, sess.Challenge, challengeDeadline(sess), string(cookie), expiresAt, sess.ID}
-	if expected != nil {
-		query += ` AND challenge=? AND (expires_at IS NULL OR expires_at>?)`
-		args = append(args, *expected, time.Now().UTC().Format(time.RFC3339))
-	}
-
-	result, err := s.db.ExecContext(ctx, query, args...)
+	result, err := s.db.ExecContext(ctx,
+		`UPDATE sessions SET user_id=?, state=?, public_key=?, algorithm=?, challenge=?, challenge_expires_at=?, cookie=?, expires_at=?
+		 WHERE id=? AND COALESCE(challenge, '')=? AND (expires_at IS NULL OR expires_at>?)`,
+		sess.UserID, string(sess.State), nullableJSON(sess.PublicKey), sess.Algorithm,
+		sess.Challenge, challengeDeadline(sess), string(cookie), expiresAt, sess.ID,
+		expected, time.Now().UTC().Format(time.RFC3339),
+	)
 	if err != nil {
 		return fmt.Errorf("sqlite session update: %w", err)
 	}
@@ -205,13 +199,10 @@ func (s *Store) update(ctx context.Context, sess *session.Session, expected *str
 	if count != 0 {
 		return nil
 	}
-	if expected != nil {
-		if _, err := s.Get(ctx, sess.ID); err != nil {
-			return err
-		}
-		return session.ErrChallengeChanged
+	if _, err := s.Get(ctx, sess.ID); err != nil {
+		return err
 	}
-	return session.ErrSessionNotFound
+	return session.ErrChallengeChanged
 }
 
 func (s *Store) deleteExpired(ctx context.Context, id string, now time.Time) error {

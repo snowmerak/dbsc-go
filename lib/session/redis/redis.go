@@ -138,48 +138,43 @@ func (s *Store) GetByUserID(ctx context.Context, userID string) ([]*session.Sess
 	return sessions, nil
 }
 
-// Update updates an existing session in Redis.
+// Update replaces a session if its challenge has not changed since it was read.
 func (s *Store) Update(ctx context.Context, sess *session.Session) error {
-	key := s.sessionKey(sess.ID)
-
-	// Check existence.
-	exists, err := s.client.Do(ctx, s.client.B().Exists().Key(key).Build()).AsBool()
-	if err != nil {
-		return fmt.Errorf("redis session update: exists: %w", err)
-	}
-	if !exists {
-		return session.ErrSessionNotFound
-	}
-
-	data, err := json.Marshal(sess)
-	if err != nil {
-		return fmt.Errorf("redis session update: marshal: %w", err)
-	}
-
+	var ttlSeconds string
 	if sess.ExpiresAt != nil {
 		ttl := time.Until(*sess.ExpiresAt)
 		if ttl <= 0 {
 			ttl = time.Second
 		}
-		err = s.client.Do(ctx, s.client.B().Set().Key(key).Value(string(data)).Ex(ttl).Build()).Error()
-	} else {
-		err = s.client.Do(ctx, s.client.B().Set().Key(key).Value(string(data)).Build()).Error()
+		ttlSeconds = strconv.FormatInt(int64(ttl/time.Second), 10)
 	}
-	if err != nil {
-		return fmt.Errorf("redis session update: %w", err)
-	}
-
-	return nil
+	return s.writeIfChallenge(ctx, updateFromSnapshot, sess.Challenge, sess, ttlSeconds)
 }
 
-var updateIfChallenge = rueidis.NewLuaScript(`
+const checkChallenge = `
 local current = redis.call("GET", KEYS[1])
 if not current then
 	return 0
 end
-if cjson.decode(current).challenge ~= ARGV[1] then
+local challenge = cjson.decode(current).challenge
+if challenge == nil or challenge == cjson.null then
+	challenge = ""
+end
+if challenge ~= ARGV[1] then
 	return -1
 end
+`
+
+var updateFromSnapshot = rueidis.NewLuaScript(checkChallenge + `
+if ARGV[3] == "" then
+	redis.call("SET", KEYS[1], ARGV[2])
+else
+	redis.call("SET", KEYS[1], ARGV[2], "EX", ARGV[3])
+end
+return 1
+`)
+
+var updateIfChallenge = rueidis.NewLuaScript(checkChallenge + `
 redis.call("SET", KEYS[1], ARGV[2])
 if ARGV[3] ~= "" then
 	redis.call("PEXPIREAT", KEYS[1], ARGV[3])
@@ -189,16 +184,20 @@ return 1
 
 // UpdateIfChallenge atomically verifies and replaces the current challenge.
 func (s *Store) UpdateIfChallenge(ctx context.Context, expected string, sess *session.Session) error {
-	data, err := json.Marshal(sess)
-	if err != nil {
-		return fmt.Errorf("redis session update: marshal: %w", err)
-	}
 	var expiresAt string
 	if sess.ExpiresAt != nil {
 		expiresAt = strconv.FormatInt(sess.ExpiresAt.UnixMilli(), 10)
 	}
-	result, err := updateIfChallenge.Exec(ctx, s.client, []string{s.sessionKey(sess.ID)},
-		[]string{expected, string(data), expiresAt}).AsInt64()
+	return s.writeIfChallenge(ctx, updateIfChallenge, expected, sess, expiresAt)
+}
+
+func (s *Store) writeIfChallenge(ctx context.Context, script *rueidis.Lua, expected string, sess *session.Session, expiry string) error {
+	data, err := json.Marshal(sess)
+	if err != nil {
+		return fmt.Errorf("redis session update: marshal: %w", err)
+	}
+	result, err := script.Exec(ctx, s.client, []string{s.sessionKey(sess.ID)},
+		[]string{expected, string(data), expiry}).AsInt64()
 	if err != nil {
 		return fmt.Errorf("redis session update: %w", err)
 	}
