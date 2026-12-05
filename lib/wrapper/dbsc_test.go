@@ -205,6 +205,20 @@ func checkSessionCredentials(t *testing.T, store session.Store, origin string, s
 	boundCookie := issuedCookie(t, request(http.MethodPost, "/dbsc/register", "", registration, initial))
 	expectStatus(t, request(http.MethodGet, "/me", "", "", initial), http.StatusUnauthorized)
 
+	ownerSnapshot := load(id)
+	changedOwner := *ownerSnapshot
+	changedOwner.UserID = "another user"
+	if err := store.Update(t.Context(), &changedOwner); err != session.ErrSessionOwnerChanged {
+		t.Fatalf("updating session owner returned %v, want owner changed", err)
+	}
+	changedOwner.Challenge = "replacement challenge"
+	if err := store.UpdateIfChallenge(t.Context(), ownerSnapshot.Challenge, &changedOwner); err != session.ErrSessionOwnerChanged {
+		t.Fatalf("updating session owner with a challenge returned %v, want owner changed", err)
+	}
+	if sess := load(id); sess.UserID != ownerSnapshot.UserID || sess.Challenge != ownerSnapshot.Challenge {
+		t.Fatal("rejecting an owner change modified the stored session")
+	}
+
 	challenge := func(resp *http.Response) *session.Session {
 		expectStatus(t, resp, http.StatusForbidden)
 		sess := load(id)

@@ -68,11 +68,8 @@ func (s *Store) Create(ctx context.Context, sess *session.Session) error {
 	cmds := make([]rueidis.Completed, 0, 3)
 
 	if sess.ExpiresAt != nil {
-		ttl := time.Until(*sess.ExpiresAt)
-		if ttl <= 0 {
-			ttl = time.Second
-		}
-		cmds = append(cmds, s.client.B().Set().Key(key).Value(string(data)).Ex(ttl).Build())
+		ttl := max(time.Until(*sess.ExpiresAt), time.Millisecond)
+		cmds = append(cmds, s.client.B().Set().Key(key).Value(string(data)).Px(ttl).Build())
 	} else {
 		cmds = append(cmds, s.client.B().Set().Key(key).Value(string(data)).Build())
 	}
@@ -124,13 +121,13 @@ func (s *Store) GetByUserID(ctx context.Context, userID string) ([]*session.Sess
 	var sessions []*session.Session
 	for _, id := range ids {
 		sess, err := s.Get(ctx, id)
-		if err != nil {
-			if err == session.ErrSessionNotFound {
-				// Session expired, clean up the set.
-				s.client.Do(ctx, s.client.B().Srem().Key(s.userKey(userID)).Member(id).Build())
-				continue
-			}
+		if err != nil && err != session.ErrSessionNotFound {
 			return nil, err
+		}
+		if sess == nil || sess.UserID != userID {
+			// Drop expired sessions and stale index entries from older stores.
+			s.client.Do(ctx, s.client.B().Srem().Key(s.userKey(userID)).Member(id).Build())
+			continue
 		}
 		sessions = append(sessions, sess)
 	}
@@ -140,15 +137,12 @@ func (s *Store) GetByUserID(ctx context.Context, userID string) ([]*session.Sess
 
 // Update replaces a session if its challenge has not changed since it was read.
 func (s *Store) Update(ctx context.Context, sess *session.Session) error {
-	var ttlSeconds string
+	var ttlMillis string
 	if sess.ExpiresAt != nil {
-		ttl := time.Until(*sess.ExpiresAt)
-		if ttl <= 0 {
-			ttl = time.Second
-		}
-		ttlSeconds = strconv.FormatInt(int64(ttl/time.Second), 10)
+		ttl := max(time.Until(*sess.ExpiresAt), time.Millisecond)
+		ttlMillis = strconv.FormatInt(ttl.Milliseconds(), 10)
 	}
-	return s.writeIfChallenge(ctx, updateFromSnapshot, sess.Challenge, sess, ttlSeconds)
+	return s.writeIfChallenge(ctx, updateFromSnapshot, sess.Challenge, sess, ttlMillis)
 }
 
 const checkChallenge = `
@@ -156,12 +150,16 @@ local current = redis.call("GET", KEYS[1])
 if not current then
 	return 0
 end
-local challenge = cjson.decode(current).challenge
+local record = cjson.decode(current)
+local challenge = record.challenge
 if challenge == nil or challenge == cjson.null then
 	challenge = ""
 end
 if challenge ~= ARGV[1] then
 	return -1
+end
+if record.user_id ~= ARGV[4] then
+	return -2
 end
 `
 
@@ -169,7 +167,7 @@ var updateFromSnapshot = rueidis.NewLuaScript(checkChallenge + `
 if ARGV[3] == "" then
 	redis.call("SET", KEYS[1], ARGV[2])
 else
-	redis.call("SET", KEYS[1], ARGV[2], "EX", ARGV[3])
+	redis.call("SET", KEYS[1], ARGV[2], "PX", ARGV[3])
 end
 return 1
 `)
@@ -197,7 +195,7 @@ func (s *Store) writeIfChallenge(ctx context.Context, script *rueidis.Lua, expec
 		return fmt.Errorf("redis session update: marshal: %w", err)
 	}
 	result, err := script.Exec(ctx, s.client, []string{s.sessionKey(sess.ID)},
-		[]string{expected, string(data), expiry}).AsInt64()
+		[]string{expected, string(data), expiry, sess.UserID}).AsInt64()
 	if err != nil {
 		return fmt.Errorf("redis session update: %w", err)
 	}
@@ -206,6 +204,8 @@ func (s *Store) writeIfChallenge(ctx context.Context, script *rueidis.Lua, expec
 		return nil
 	case 0:
 		return session.ErrSessionNotFound
+	case -2:
+		return session.ErrSessionOwnerChanged
 	default:
 		return session.ErrChallengeChanged
 	}
@@ -236,6 +236,14 @@ func (s *Store) Delete(ctx context.Context, sessionID string) error {
 	return nil
 }
 
+var deleteIfOwned = rueidis.NewLuaScriptNoSha(`
+local current = redis.call("GET", KEYS[1])
+if current and cjson.decode(current).user_id == ARGV[1] then
+	return redis.call("DEL", KEYS[1])
+end
+return 0
+`)
+
 // DeleteByUserID removes all sessions belonging to a user.
 func (s *Store) DeleteByUserID(ctx context.Context, userID string) error {
 	ids, err := s.client.Do(ctx, s.client.B().Smembers().Key(s.userKey(userID)).Build()).AsStrSlice()
@@ -250,12 +258,11 @@ func (s *Store) DeleteByUserID(ctx context.Context, userID string) error {
 		return nil
 	}
 
-	cmds := make([]rueidis.Completed, 0, len(ids))
+	deletions := make([]rueidis.LuaExec, 0, len(ids))
 	for _, id := range ids {
-		cmds = append(cmds, s.client.B().Del().Key(s.sessionKey(id)).Build())
+		deletions = append(deletions, rueidis.LuaExec{Keys: []string{s.sessionKey(id)}, Args: []string{userID}})
 	}
-
-	for _, resp := range s.client.DoMulti(ctx, cmds...) {
+	for _, resp := range deleteIfOwned.ExecMulti(ctx, s.client, deletions...) {
 		if err := resp.Error(); err != nil {
 			return fmt.Errorf("redis session deleteByUser: %w", err)
 		}

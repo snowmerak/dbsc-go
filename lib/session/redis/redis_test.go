@@ -10,7 +10,8 @@ import (
 	"github.com/snowmerak/dbsc-go/lib/session"
 )
 
-func TestDeleteByUserIDKeepsConcurrentSessionIndexed(t *testing.T) {
+func newRedisTestStore(t *testing.T) *Store {
+	t.Helper()
 	address := os.Getenv("DBSC_TEST_REDIS_ADDRESS")
 	if address == "" {
 		t.Skip("set DBSC_TEST_REDIS_ADDRESS to run the Redis integration test")
@@ -21,10 +22,14 @@ func TestDeleteByUserIDKeepsConcurrentSessionIndexed(t *testing.T) {
 	}
 	t.Cleanup(client.Close)
 
+	return New(client, WithPrefix("dbsc-store-test:"+session.NewID()))
+}
+
+func TestDeleteByUserIDKeepsConcurrentSessionIndexed(t *testing.T) {
+	store := newRedisTestStore(t)
+
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	prefix := WithPrefix("dbsc-revoke-test:" + session.NewID())
-	store := New(client, prefix)
 	old := &session.Session{ID: session.NewID(), UserID: "alice"}
 	fresh := &session.Session{ID: session.NewID(), UserID: old.UserID}
 	t.Cleanup(func() {
@@ -39,7 +44,7 @@ func TestDeleteByUserIDKeepsConcurrentSessionIndexed(t *testing.T) {
 
 	snapshotRead := make(chan struct{})
 	resume := make(chan struct{})
-	revokingStore := New(&membershipReadBarrier{Client: client, read: snapshotRead, resume: resume}, prefix)
+	revokingStore := New(&membershipReadBarrier{Client: store.client, read: snapshotRead, resume: resume}, WithPrefix(store.opts.prefix))
 	finished := make(chan error, 1)
 	go func() {
 		finished <- revokingStore.DeleteByUserID(ctx, old.UserID)
@@ -100,4 +105,66 @@ func (b *membershipReadBarrier) Do(ctx context.Context, cmd rueidis.Completed) r
 		}
 	}
 	return result
+}
+
+func TestSessionOwnerRemainsIndexed(t *testing.T) {
+	store := newRedisTestStore(t)
+	ctx := t.Context()
+	sess := &session.Session{ID: session.NewID(), UserID: "alice", Challenge: "current"}
+	if err := store.Create(ctx, sess); err != nil {
+		t.Fatal(err)
+	}
+
+	changed := *sess
+	changed.UserID = "bob"
+	if err := store.Update(ctx, &changed); err != session.ErrSessionOwnerChanged {
+		t.Fatalf("owner update returned %v", err)
+	}
+	changed.Challenge = "replacement"
+	if err := store.UpdateIfChallenge(ctx, sess.Challenge, &changed); err != session.ErrSessionOwnerChanged {
+		t.Fatalf("owner update with a challenge returned %v", err)
+	}
+
+	// Older stores could leave the same ID in another user's index.
+	index := store.userKey(changed.UserID)
+	addStaleEntry := func() {
+		t.Helper()
+		if err := store.client.Do(ctx, store.client.B().Sadd().Key(index).Member(sess.ID).Build()).Error(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	addStaleEntry()
+	stale, err := store.GetByUserID(ctx, changed.UserID)
+	if err != nil || len(stale) != 0 {
+		t.Fatalf("stale index returned %v, %v", stale, err)
+	}
+	addStaleEntry()
+	if err := store.DeleteByUserID(ctx, changed.UserID); err != nil {
+		t.Fatal(err)
+	}
+
+	owned, err := store.GetByUserID(ctx, sess.UserID)
+	if err != nil || len(owned) != 1 || owned[0].ID != sess.ID {
+		t.Fatalf("owner index returned %v, %v", owned, err)
+	}
+	if err := store.DeleteByUserID(ctx, sess.UserID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCreatePreservesSubsecondExpiry(t *testing.T) {
+	store := newRedisTestStore(t)
+	ctx := t.Context()
+	deadline := time.Now().Add(850 * time.Millisecond)
+	sess := &session.Session{ID: session.NewID(), UserID: "alice", ExpiresAt: &deadline}
+	if err := store.Create(ctx, sess); err != nil {
+		t.Fatal(err)
+	}
+	milliseconds, err := store.client.Do(ctx, store.client.B().Pttl().Key(store.sessionKey(sess.ID)).Build()).AsInt64()
+	if err != nil || milliseconds <= 0 || milliseconds > 850 {
+		t.Fatalf("pending session TTL = %d ms, %v", milliseconds, err)
+	}
+	if err := store.DeleteByUserID(ctx, sess.UserID); err != nil {
+		t.Fatal(err)
+	}
 }

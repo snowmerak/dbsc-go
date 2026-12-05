@@ -5,7 +5,9 @@ import (
 	"errors"
 	"flag"
 	"log"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -41,54 +43,60 @@ type Event struct {
 	Detail  string `json:"detail,omitempty"`
 }
 
-var (
-	eventLog   []Event
-	eventLogMu sync.RWMutex
-)
+const eventLogLimit = 100
+
+type eventBuffer struct {
+	mu      sync.RWMutex
+	entries []Event
+	total   int
+}
+
+var eventLog eventBuffer
+
+func (b *eventBuffer) append(e Event) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.entries = append(b.entries, e)
+	b.total++
+	if len(b.entries) > eventLogLimit {
+		b.entries = b.entries[len(b.entries)-eventLogLimit:]
+	}
+}
+
+func (b *eventBuffer) since(cursor int) ([]Event, int) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if cursor >= b.total {
+		return nil, b.total
+	}
+	first := b.total - len(b.entries)
+	return slices.Clone(b.entries[max(cursor, first)-first:]), b.total
+}
 
 func addEvent(typ, user, sessionID, detail string) {
-	eventLogMu.Lock()
-	defer eventLogMu.Unlock()
-	e := Event{
+	eventLog.append(Event{
 		Time:    time.Now().Format("15:04:05"),
 		Type:    typ,
-		User:    user,
+		User:    strings.Clone(user),
 		Session: sessionID,
 		Detail:  detail,
-	}
-	eventLog = append(eventLog, e)
-	if len(eventLog) > 100 {
-		eventLog = eventLog[len(eventLog)-100:]
-	}
+	})
 	log.Printf("[%s] user=%s session=%s %s", typ, user, sessionID, detail)
 }
 
 var errInvalidEventCursor = errors.New("invalid event cursor")
 
-func getEvents(cursor string) ([]Event, error) {
+func getEvents(cursor string) ([]Event, int, error) {
 	since := 0
 	if cursor != "" {
 		offset, err := strconv.Atoi(cursor)
 		if err != nil || offset < 0 {
-			return nil, errInvalidEventCursor
+			return nil, 0, errInvalidEventCursor
 		}
 		since = offset
 	}
-
-	eventLogMu.RLock()
-	defer eventLogMu.RUnlock()
-	if since >= len(eventLog) {
-		return nil, nil
-	}
-	result := make([]Event, len(eventLog)-since)
-	copy(result, eventLog[since:])
-	return result, nil
-}
-
-func getEventCount() int {
-	eventLogMu.RLock()
-	defer eventLogMu.RUnlock()
-	return len(eventLog)
+	events, next := eventLog.since(since)
+	return events, next, nil
 }
 
 // --- JSON helpers ---

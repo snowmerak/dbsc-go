@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/snowmerak/dbsc-go/lib/session"
@@ -11,7 +12,8 @@ import (
 
 // Store is an in-memory session store backed by sync.Map.
 type Store struct {
-	sessions sync.Map // map[sessionID]*session.Session
+	sessions    sync.Map // map[sessionID]*session.Session
+	nextCleanup atomic.Int64
 }
 
 // New creates a new in-memory session Store.
@@ -21,8 +23,24 @@ func New() *Store {
 
 // Create persists a new session in memory.
 func (s *Store) Create(_ context.Context, sess *session.Session) error {
+	s.pruneExpired(time.Now())
 	s.sessions.Store(sess.ID, clone(sess))
 	return nil
+}
+
+func (s *Store) pruneExpired(now time.Time) {
+	next := s.nextCleanup.Load()
+	if now.UnixNano() < next || !s.nextCleanup.CompareAndSwap(next, now.Add(time.Minute).UnixNano()) {
+		return
+	}
+
+	s.sessions.Range(func(key, value any) bool {
+		sess := value.(*session.Session)
+		if sess.ExpiresAt != nil && !now.Before(*sess.ExpiresAt) {
+			s.sessions.CompareAndDelete(key, sess)
+		}
+		return true
+	})
 }
 
 // Get retrieves a session by ID.
@@ -81,6 +99,9 @@ func (s *Store) UpdateIfChallenge(_ context.Context, expected string, next *sess
 		}
 		if current.Challenge != expected {
 			return session.ErrChallengeChanged
+		}
+		if current.UserID != next.UserID {
+			return session.ErrSessionOwnerChanged
 		}
 		if s.sessions.CompareAndSwap(next.ID, current, clone(next)) {
 			return nil

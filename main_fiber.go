@@ -56,13 +56,13 @@ func runFiberServer() {
 
 	// --- Event log API ---
 	app.Get("/api/events", func(c fiber.Ctx) error {
-		events, err := getEvents(c.Query("since"))
+		events, next, err := getEvents(c.Query("since"))
 		if err != nil {
 			return fiber.NewError(fiber.StatusBadRequest, err.Error())
 		}
 		return c.JSON(fiber.Map{
 			"events": events,
-			"total":  getEventCount(),
+			"total":  next,
 		})
 	})
 

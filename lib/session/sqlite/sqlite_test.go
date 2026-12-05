@@ -5,6 +5,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/snowmerak/dbsc-go/lib/session"
 )
 
 func TestOpenLegacyDatabase(t *testing.T) {
@@ -42,5 +45,32 @@ func TestOpenLegacyDatabase(t *testing.T) {
 		if !legacy.IsBound() || legacy.UserID != "alice" || legacy.Cookie != nil {
 			t.Fatalf("unexpected legacy session: %+v", legacy)
 		}
+	}
+}
+
+func TestCreatePrunesExpiredSessions(t *testing.T) {
+	store, err := New(filepath.Join(t.TempDir(), "sessions.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	expiredAt := time.Now().Add(-time.Minute)
+	stale := &session.Session{ID: session.NewID(), UserID: "alice", ExpiresAt: &expiredAt}
+	if err := store.Create(t.Context(), stale); err != nil {
+		t.Fatal(err)
+	}
+
+	store.nextCleanup.Store(0)
+	fresh := &session.Session{ID: session.NewID(), UserID: stale.UserID}
+	if err := store.Create(t.Context(), fresh); err != nil {
+		t.Fatal(err)
+	}
+	var rows int
+	if err := store.db.QueryRowContext(t.Context(), `SELECT count(*) FROM sessions WHERE id=?`, stale.ID).Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if rows != 0 {
+		t.Fatal("the expired row was retained after cleanup")
 	}
 }

@@ -60,7 +60,7 @@ func runHTTPServer() {
 
 	// --- Event log API ---
 	mux.HandleFunc("GET /api/events", func(w http.ResponseWriter, r *http.Request) {
-		events, err := getEvents(r.URL.Query().Get("since"))
+		events, next, err := getEvents(r.URL.Query().Get("since"))
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
@@ -68,7 +68,7 @@ func runHTTPServer() {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]any{
 			"events": events,
-			"total":  getEventCount(),
+			"total":  next,
 		})
 	})
 

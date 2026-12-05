@@ -55,12 +55,16 @@ func Start(ctx context.Context, store session.Store, userID, origin string, ttls
 	now := time.Now()
 	sess := &session.Session{
 		ID:        session.NewID(),
-		UserID:    userID,
+		UserID:    strings.Clone(userID),
 		State:     session.StateActive,
 		CreatedAt: now,
 	}
 	issueChallenge(sess, now, ttls.Challenge)
 	cookie := issueCookie(sess, origin, now, ttls)
+	if sess.ExpiresAt == nil || sess.Cookie.ExpiresAt.Before(*sess.ExpiresAt) {
+		expiresAt := sess.Cookie.ExpiresAt
+		sess.ExpiresAt = &expiresAt
+	}
 	if err := store.Create(ctx, sess); err != nil {
 		return nil, "", err
 	}

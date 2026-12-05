@@ -24,13 +24,14 @@ type Config struct {
 	ChallengeTTL time.Duration                             // Lifetime of a server-issued challenge.
 	SessionTTL   time.Duration                             // Time-to-live for the server session. 0 = Infinite.
 	Logger       *slog.Logger                              // Optional
-	OnEvent      func(typ, user, sessionID, detail string) // Optional callback for UI events
+	OnEvent      func(typ, user, sessionID, detail string) // Optional asynchronous registration and refresh callback
 }
 
 // Manager is the fully autonomous DBSC handler.
 type Manager struct {
 	cfg       Config
 	lifetimes sessionauth.Lifetimes
+	events    *sessionauth.EventDispatcher
 }
 
 // New creates a new DBSC Manager.
@@ -51,7 +52,8 @@ func New(cfg Config) *Manager {
 		cfg.ChallengeTTL = sessionauth.DefaultChallengeTTL
 	}
 	return &Manager{
-		cfg: cfg,
+		cfg:    cfg,
+		events: sessionauth.NewEventDispatcher(cfg.OnEvent, cfg.Logger),
 		lifetimes: sessionauth.Lifetimes{
 			Cookie: cfg.CookieTTL, Session: cfg.SessionTTL, Challenge: cfg.ChallengeTTL,
 		},
@@ -131,7 +133,7 @@ func (m *Manager) RegisterHandler() fiber.Handler {
 					jwkStr = jwkStr[:60] + "..."
 				}
 			}
-			m.cfg.OnEvent("REGISTER", sess.UserID, sess.ID, fmt.Sprintf("alg=%s jwk=%s", sess.Algorithm, jwkStr))
+			m.events.Notify("REGISTER", sess.UserID, sess.ID, fmt.Sprintf("alg=%s jwk=%s", sess.Algorithm, jwkStr))
 		}
 
 		instruction := m.makeInstruction(sess)
@@ -180,7 +182,7 @@ func (m *Manager) RefreshHandler() fiber.Handler {
 			m.cfg.Logger.Info("DBSC Session Refreshed", "user", sess.UserID, "session", sess.ID)
 		}
 		if m.cfg.OnEvent != nil {
-			m.cfg.OnEvent("REFRESH", sess.UserID, sess.ID, "session extended")
+			m.events.Notify("REFRESH", sess.UserID, sess.ID, "session extended")
 		}
 
 		instruction := m.makeInstruction(sess)

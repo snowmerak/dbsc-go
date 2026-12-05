@@ -8,8 +8,8 @@ DBSC binds user web sessions to their specific device using a secure hardware en
 
 - **Autonomous DBSC Managers**: High-level wrappers for `net/http` and `gofiber/fiber/v3` that abstract the complex DBSC state machine away from your business logic.
 - **Signed Proofs**: Verifies ES256 and RS256 proofs during registration and refresh.
-- **Decoupled TTLs**: The browser cookie uses `CookieTTL` rounded up to whole seconds. The server allows two extra seconds beyond `CookieTTL` for rounding and response delivery. `SessionTTL` controls how long the underlying session can be refreshed.
-- **Event Hooks**: Observe session lifecycle events (Login, Register, Refresh, Terminate) through asynchronous callbacks to integrate with your application's logging or metrics.
+- **Decoupled TTLs**: The browser cookie uses `CookieTTL` rounded up to whole seconds. The server allows two extra seconds beyond `CookieTTL` for rounding and response delivery. `SessionTTL` controls how long the underlying session can be refreshed. A session awaiting registration expires by the initial cookie deadline, including when `SessionTTL` is zero.
+- **Event Hooks**: Registration and refresh callbacks run asynchronously in queue order. New events are dropped when the queue is full.
 
 ## Supported Frameworks
 
@@ -29,7 +29,7 @@ DBSC binds user web sessions to their specific device using a secure hardware en
 
 Use `GetSession` on protected requests to check the cookie's origin and deadline. `Store.Get` looks up the underlying session by DBSC identifier. The wrappers require TLS at the application connection and issue host-only Secure cookies.
 
-Existing sessions require a new sign-in. SQLite adds the cookie and challenge deadline fields when opening an existing database. Custom stores must implement `UpdateIfChallenge` as an atomic comparison and update. Ordinary `Update` calls must also compare the stored challenge with the challenge in the supplied session.
+Existing sessions require a new sign-in. SQLite adds the cookie and challenge deadline fields when opening an existing database. Custom stores must implement `UpdateIfChallenge` as an atomic comparison and update. Ordinary `Update` calls must also compare the stored challenge with the challenge in the supplied session. Both update operations must reject changes to the session owner.
 
 ## Usage Example
 

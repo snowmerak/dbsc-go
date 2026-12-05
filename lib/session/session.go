@@ -15,6 +15,9 @@ var ErrSessionNotFound = errors.New("session: not found")
 // ErrChallengeChanged is returned when a DBSC challenge was already replaced.
 var ErrChallengeChanged = errors.New("session: challenge changed")
 
+// ErrSessionOwnerChanged is returned when an update attempts to change the session owner.
+var ErrSessionOwnerChanged = errors.New("session: owner changed")
+
 // CookieCredential records the fingerprint and server-side deadline of the active cookie.
 type CookieCredential struct {
 	Origin    string    `json:"origin"`
@@ -38,7 +41,7 @@ type Session struct {
 	// ID is the unique session identifier (UUIDv7).
 	ID string `json:"id"`
 
-	// UserID is the user this session belongs to.
+	// UserID is fixed when the session is created.
 	UserID string `json:"user_id"`
 
 	// State is the current session state (active or bound).
@@ -87,10 +90,12 @@ type Store interface {
 	// Update replaces an unexpired session only if the stored challenge still
 	// matches session.Challenge. Return ErrChallengeChanged on a mismatch.
 	// To replace the challenge itself, use UpdateIfChallenge.
+	// Return ErrSessionOwnerChanged on an attempt to change UserID.
 	Update(ctx context.Context, session *Session) error
 
 	// UpdateIfChallenge replaces an unexpired session atomically if its challenge
 	// matches expected. Return ErrChallengeChanged on a mismatch.
+	// Return ErrSessionOwnerChanged on an attempt to change UserID.
 	UpdateIfChallenge(ctx context.Context, expected string, session *Session) error
 
 	// Delete removes a session by its ID.

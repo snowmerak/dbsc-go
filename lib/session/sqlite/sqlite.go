@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -32,7 +33,8 @@ CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
 
 // Store is a SQLite-backed session store using modernc.org/sqlite.
 type Store struct {
-	db *sql.DB
+	db          *sql.DB
+	nextCleanup atomic.Int64
 }
 
 // New creates a new SQLite session Store.
@@ -84,6 +86,9 @@ func (s *Store) Close() error {
 
 // Create persists a new session.
 func (s *Store) Create(ctx context.Context, sess *session.Session) error {
+	if err := s.pruneExpired(ctx, time.Now()); err != nil {
+		return err
+	}
 	publicKey := nullableJSON(sess.PublicKey)
 	cookie, err := json.Marshal(sess.Cookie)
 	if err != nil {
@@ -92,7 +97,7 @@ func (s *Store) Create(ctx context.Context, sess *session.Session) error {
 
 	var expiresAt *string
 	if sess.ExpiresAt != nil {
-		t := sess.ExpiresAt.UTC().Format(time.RFC3339)
+		t := sess.ExpiresAt.UTC().Format(time.RFC3339Nano)
 		expiresAt = &t
 	}
 
@@ -105,6 +110,23 @@ func (s *Store) Create(ctx context.Context, sess *session.Session) error {
 	)
 	if err != nil {
 		return fmt.Errorf("sqlite session create: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) pruneExpired(ctx context.Context, now time.Time) error {
+	next := s.nextCleanup.Load()
+	scheduled := now.Add(time.Minute).UnixNano()
+	if now.UnixNano() < next || !s.nextCleanup.CompareAndSwap(next, scheduled) {
+		return nil
+	}
+
+	// A second prefix compares before every UTC timestamp within that second,
+	// including records written without fractional seconds.
+	cutoff := now.UTC().Format("2006-01-02T15:04:05")
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE expires_at < ?`, cutoff); err != nil {
+		s.nextCleanup.CompareAndSwap(scheduled, next)
+		return fmt.Errorf("sqlite session cleanup: %w", err)
 	}
 	return nil
 }
@@ -178,16 +200,16 @@ func (s *Store) UpdateIfChallenge(ctx context.Context, expected string, sess *se
 	}
 	var expiresAt *string
 	if sess.ExpiresAt != nil {
-		value := sess.ExpiresAt.UTC().Format(time.RFC3339)
+		value := sess.ExpiresAt.UTC().Format(time.RFC3339Nano)
 		expiresAt = &value
 	}
 
 	result, err := s.db.ExecContext(ctx,
-		`UPDATE sessions SET user_id=?, state=?, public_key=?, algorithm=?, challenge=?, challenge_expires_at=?, cookie=?, expires_at=?
-		 WHERE id=? AND COALESCE(challenge, '')=? AND (expires_at IS NULL OR expires_at>?)`,
-		sess.UserID, string(sess.State), nullableJSON(sess.PublicKey), sess.Algorithm,
-		sess.Challenge, challengeDeadline(sess), string(cookie), expiresAt, sess.ID,
-		expected, time.Now().UTC().Format(time.RFC3339),
+		`UPDATE sessions SET state=?, public_key=?, algorithm=?, challenge=?, challenge_expires_at=?, cookie=?, expires_at=?
+		 WHERE id=? AND user_id=? AND COALESCE(challenge, '')=? AND (expires_at IS NULL OR julianday(expires_at)>julianday(?))`,
+		string(sess.State), nullableJSON(sess.PublicKey), sess.Algorithm,
+		sess.Challenge, challengeDeadline(sess), string(cookie), expiresAt, sess.ID, sess.UserID,
+		expected, time.Now().UTC().Format(time.RFC3339Nano),
 	)
 	if err != nil {
 		return fmt.Errorf("sqlite session update: %w", err)
@@ -199,14 +221,18 @@ func (s *Store) UpdateIfChallenge(ctx context.Context, expected string, sess *se
 	if count != 0 {
 		return nil
 	}
-	if _, err := s.Get(ctx, sess.ID); err != nil {
+	current, err := s.Get(ctx, sess.ID)
+	if err != nil {
 		return err
+	}
+	if current.Challenge == expected && current.UserID != sess.UserID {
+		return session.ErrSessionOwnerChanged
 	}
 	return session.ErrChallengeChanged
 }
 
 func (s *Store) deleteExpired(ctx context.Context, id string, now time.Time) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE id=? AND expires_at<=?`, id, now.UTC().Format(time.RFC3339))
+	_, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE id=? AND julianday(expires_at)<=julianday(?)`, id, now.UTC().Format(time.RFC3339Nano))
 	return err
 }
 
@@ -292,7 +318,7 @@ func populateSession(sess *session.Session, state string,
 		sess.ChallengeExpiresAt = deadline
 	}
 	if expiresAt != nil {
-		t, err := time.Parse(time.RFC3339, *expiresAt)
+		t, err := time.Parse(time.RFC3339Nano, *expiresAt)
 		if err != nil {
 			return nil, fmt.Errorf("parse expires_at: %w", err)
 		}
