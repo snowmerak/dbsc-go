@@ -4,7 +4,6 @@ import (
 	"crypto/tls"
 	"log"
 	"log/slog"
-	"strconv"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
@@ -57,8 +56,10 @@ func runFiberServer() {
 
 	// --- Event log API ---
 	app.Get("/api/events", func(c fiber.Ctx) error {
-		since, _ := strconv.Atoi(c.Query("since", "0"))
-		events := getEvents(since)
+		events, err := getEvents(c.Query("since"))
+		if err != nil {
+			return fiber.NewError(fiber.StatusBadRequest, err.Error())
+		}
 		return c.JSON(fiber.Map{
 			"events": events,
 			"total":  getEventCount(),

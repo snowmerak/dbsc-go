@@ -246,11 +246,14 @@ func (s *Store) DeleteByUserID(ctx context.Context, userID string) error {
 		return fmt.Errorf("redis session deleteByUser: %w", err)
 	}
 
-	cmds := make([]rueidis.Completed, 0, len(ids)+1)
+	if len(ids) == 0 {
+		return nil
+	}
+
+	cmds := make([]rueidis.Completed, 0, len(ids))
 	for _, id := range ids {
 		cmds = append(cmds, s.client.B().Del().Key(s.sessionKey(id)).Build())
 	}
-	cmds = append(cmds, s.client.B().Del().Key(s.userKey(userID)).Build())
 
 	for _, resp := range s.client.DoMulti(ctx, cmds...) {
 		if err := resp.Error(); err != nil {
@@ -258,5 +261,10 @@ func (s *Store) DeleteByUserID(ctx context.Context, userID string) error {
 		}
 	}
 
+	// Keep sessions created after the snapshot in the user's index.
+	// If a deletion failed, leave the index intact so callers can retry.
+	if err := s.client.Do(ctx, s.client.B().Srem().Key(s.userKey(userID)).Member(ids...).Build()).Error(); err != nil {
+		return fmt.Errorf("redis session deleteByUser: remove index members: %w", err)
+	}
 	return nil
 }

@@ -2,8 +2,10 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"log"
+	"strconv"
 	"sync"
 	"time"
 
@@ -61,15 +63,26 @@ func addEvent(typ, user, sessionID, detail string) {
 	log.Printf("[%s] user=%s session=%s %s", typ, user, sessionID, detail)
 }
 
-func getEvents(since int) []Event {
+var errInvalidEventCursor = errors.New("invalid event cursor")
+
+func getEvents(cursor string) ([]Event, error) {
+	since := 0
+	if cursor != "" {
+		offset, err := strconv.Atoi(cursor)
+		if err != nil || offset < 0 {
+			return nil, errInvalidEventCursor
+		}
+		since = offset
+	}
+
 	eventLogMu.RLock()
 	defer eventLogMu.RUnlock()
 	if since >= len(eventLog) {
-		return nil
+		return nil, nil
 	}
 	result := make([]Event, len(eventLog)-since)
 	copy(result, eventLog[since:])
-	return result
+	return result, nil
 }
 
 func getEventCount() int {

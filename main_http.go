@@ -5,7 +5,6 @@ import (
 	"log"
 	"log/slog"
 	"net/http"
-	"strconv"
 	"time"
 
 	dbschttp "github.com/snowmerak/dbsc-go/lib/wrapper/http"
@@ -61,12 +60,11 @@ func runHTTPServer() {
 
 	// --- Event log API ---
 	mux.HandleFunc("GET /api/events", func(w http.ResponseWriter, r *http.Request) {
-		sinceStr := r.URL.Query().Get("since")
-		since := 0
-		if sinceStr != "" {
-			since, _ = strconv.Atoi(sinceStr)
+		events, err := getEvents(r.URL.Query().Get("since"))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
 		}
-		events := getEvents(since)
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]any{
 			"events": events,
