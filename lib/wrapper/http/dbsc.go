@@ -1,91 +1,86 @@
 package http
 
 import (
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/snowmerak/dbsc-go/lib/protocol"
 	"github.com/snowmerak/dbsc-go/lib/session"
+	"github.com/snowmerak/dbsc-go/lib/wrapper/internal/sessionauth"
 )
 
 // Config represents the DBSC Manager configuration.
 type Config struct {
-	Store        session.Store
-	CookieName   string
-	CookiePath   string
-	CookieDomain string
-	Secure       bool
-	SameSite     http.SameSite
-	CookieTTL    time.Duration                             // Time-to-live for the browser cookie
-	SessionTTL   time.Duration                             // Time-to-live for the server session. 0 = Infinite.
-	Logger       *slog.Logger                              // Optional
-	OnEvent      func(typ, user, sessionID, detail string) // Optional callback for UI events
+	Store            session.Store
+	CookieName       string
+	CookiePath       string
+	RegistrationPath string // Defaults to /dbsc/register.
+	RefreshPath      string // Defaults to /dbsc/refresh.
+	CookieDomain     string // Deprecated: DBSC cookies are host-only.
+	Secure           bool   // Deprecated: DBSC cookies always use Secure.
+	SameSite         http.SameSite
+	CookieTTL        time.Duration                             // Time-to-live for each issued cookie
+	ChallengeTTL     time.Duration                             // Lifetime of a server-issued challenge.
+	SessionTTL       time.Duration                             // Time-to-live for the server session. 0 = Infinite.
+	Logger           *slog.Logger                              // Optional
+	OnEvent          func(typ, user, sessionID, detail string) // Optional asynchronous registration and refresh callback
 }
 
 // Manager is the fully autonomous DBSC handler for net/http.
 type Manager struct {
-	cfg Config
+	cfg       Config
+	cookies   sessionauth.CookieSettings
+	configErr error
+	lifetimes sessionauth.Lifetimes
+	events    *sessionauth.EventDispatcher
 }
 
 // New creates a new DBSC Manager.
 func New(cfg Config) *Manager {
-	if cfg.CookieName == "" {
-		cfg.CookieName = "session_id"
+	if cfg.CookieTTL <= 0 {
+		cfg.CookieTTL = time.Hour
 	}
-	if cfg.CookieTTL == 0 {
-		cfg.CookieTTL = 1 * time.Hour
+	if cfg.ChallengeTTL <= 0 {
+		cfg.ChallengeTTL = sessionauth.DefaultChallengeTTL
 	}
-	if cfg.CookiePath == "" {
-		cfg.CookiePath = "/"
+	cookies, configErr := (sessionauth.CookieSettings{
+		Name: cfg.CookieName, Path: cfg.CookiePath, RegistrationPath: cfg.RegistrationPath,
+		RefreshPath: cfg.RefreshPath, SameSite: cfg.SameSite,
+	}).WithDefaults()
+	return &Manager{
+		cfg:       cfg,
+		cookies:   cookies,
+		configErr: configErr,
+		events:    sessionauth.NewEventDispatcher(cfg.OnEvent, cfg.Logger),
+		lifetimes: sessionauth.Lifetimes{
+			Cookie: cfg.CookieTTL, Session: cfg.SessionTTL, Challenge: cfg.ChallengeTTL,
+		},
 	}
-	if cfg.SameSite == 0 {
-		cfg.SameSite = http.SameSiteLaxMode
-	}
-	return &Manager{cfg: cfg}
-}
-
-// generateChallenge generates a random 32-byte hex challenge.
-func generateChallenge() string {
-	b := make([]byte, 32)
-	if _, err := rand.Read(b); err != nil {
-		return "fallback-challenge"
-	}
-	return hex.EncodeToString(b)
 }
 
 // InitiateSession creates an initial session, saves it, and injects the cookie & DBSC registration header.
 func (m *Manager) InitiateSession(w http.ResponseWriter, r *http.Request, userID string) (*session.Session, error) {
-	now := time.Now()
-
-	sess := &session.Session{
-		ID:        session.NewID(),
-		UserID:    userID,
-		State:     session.StateActive,
-		Challenge: generateChallenge(),
-		CreatedAt: now,
+	if m.configErr != nil {
+		return nil, m.configErr
 	}
-
-	if m.cfg.SessionTTL > 0 {
-		expiresAt := now.Add(m.cfg.SessionTTL)
-		sess.ExpiresAt = &expiresAt
+	origin, err := sessionauth.RequestOrigin(r.TLS != nil, r.Host, r.Header.Get("Origin"))
+	if err != nil {
+		return nil, err
 	}
-
-	if err := m.cfg.Store.Create(r.Context(), sess); err != nil {
+	sess, cookie, err := sessionauth.Start(r.Context(), m.cfg.Store, userID, origin, m.lifetimes)
+	if err != nil {
 		return nil, fmt.Errorf("create session: %w", err)
 	}
-
-	m.setCookie(w, sess.ID)
+	w.Header().Add("Set-Cookie", m.cookies.Header(cookie, m.cfg.CookieTTL))
 
 	// Send Secure-Session-Registration header.
 	reg := &protocol.Registration{
 		Algorithms: []protocol.Algorithm{protocol.AlgorithmES256, protocol.AlgorithmRS256},
-		Path:       "/dbsc/register",
+		Path:       m.cookies.RegistrationPath,
 		Challenge:  sess.Challenge,
 	}
 	SetRegistration(w, reg)
@@ -97,14 +92,20 @@ func (m *Manager) InitiateSession(w http.ResponseWriter, r *http.Request, userID
 	return sess, nil
 }
 
-// GetSession extracts the session ID from the request and retrieves it from the store.
-// Returns ErrSessionNotFound if the cookie is missing or the session is invalid/expired.
+// GetSession authenticates a request using the current, unexpired session cookie.
 func (m *Manager) GetSession(r *http.Request) (*session.Session, error) {
-	cookie, err := r.Cookie(m.cfg.CookieName)
+	if m.configErr != nil {
+		return nil, m.configErr
+	}
+	origin, err := sessionauth.RequestOrigin(r.TLS != nil, r.Host, r.Header.Get("Origin"))
+	if err != nil {
+		return nil, err
+	}
+	cookie, err := r.Cookie(m.cookies.Name)
 	if err != nil {
 		return nil, session.ErrSessionNotFound
 	}
-	return m.cfg.Store.Get(r.Context(), cookie.Value)
+	return sessionauth.Get(r.Context(), m.cfg.Store, origin, cookie.Value)
 }
 
 // RegisterHandler returns an http.HandlerFunc that automatically handles DBSC registration.
@@ -115,15 +116,13 @@ func (m *Manager) RegisterHandler() http.HandlerFunc {
 			return
 		}
 
-		cookie, err := r.Cookie(m.cfg.CookieName)
-		if err != nil || cookie.Value == "" {
-			http.Error(w, "missing session cookie", http.StatusUnauthorized)
-			return
-		}
-
-		sess, err := m.cfg.Store.Get(r.Context(), cookie.Value)
-		if err != nil {
+		sess, err := m.GetSession(r)
+		switch {
+		case errors.Is(err, session.ErrSessionNotFound), errors.Is(err, sessionauth.ErrInvalidOrigin):
 			http.Error(w, "invalid session", http.StatusUnauthorized)
+			return
+		case err != nil:
+			http.Error(w, "session store unavailable", http.StatusServiceUnavailable)
 			return
 		}
 
@@ -132,53 +131,34 @@ func (m *Manager) RegisterHandler() http.HandlerFunc {
 			return
 		}
 
-		proof, _, err := ParseSessionResponse(r)
-		if err != nil {
-			challenge := &protocol.Challenge{Value: sess.Challenge} // No ID to avoid Chrome strict match errors
-			SetChallenge(w, challenge)
-			http.Error(w, "Secure-Session-Challenge issued", http.StatusForbidden)
+		updated, cookie, err := sessionauth.VerifyAndRotate(r.Context(), m.cfg.Store, sess, sess.Cookie.Origin,
+			protocol.DecodeRequestHeader(r.Header.Get("Secure-Session-Response")), m.lifetimes)
+		switch {
+		case errors.Is(err, sessionauth.ErrInvalidProof):
+			http.Error(w, "invalid or expired registration proof", http.StatusForbidden)
 			return
-		}
-
-		// Bind keys to session.
-		sess.State = session.StateBound
-		sess.PublicKey = proof.Header.JWK
-		sess.Algorithm = proof.Header.Algorithm
-		sess.Challenge = generateChallenge()
-
-		if m.cfg.SessionTTL > 0 {
-			expiresAt := time.Now().Add(m.cfg.SessionTTL)
-			sess.ExpiresAt = &expiresAt
-		} else {
-			sess.ExpiresAt = nil
-		}
-
-		if err := m.cfg.Store.Update(r.Context(), sess); err != nil {
+		case errors.Is(err, session.ErrChallengeChanged):
+			http.Error(w, "session challenge changed", http.StatusConflict)
+			return
+		case errors.Is(err, session.ErrSessionNotFound):
+			http.Error(w, "invalid session", http.StatusUnauthorized)
+			return
+		case err != nil:
 			http.Error(w, "failed to update session", http.StatusInternalServerError)
 			return
 		}
+		sess = updated
 
 		if m.cfg.Logger != nil {
 			m.cfg.Logger.Info("DBSC Device Registered", "user", sess.UserID, "session", sess.ID)
 		}
-		if m.cfg.OnEvent != nil {
-			jwkStr := ""
-			if len(proof.Header.JWK) > 0 {
-				jwkStr = string(proof.Header.JWK)
-				if len(jwkStr) > 60 {
-					jwkStr = jwkStr[:60] + "..."
-				}
-			}
-			m.cfg.OnEvent("REGISTER", sess.UserID, sess.ID, fmt.Sprintf("alg=%s jwk=%s", proof.Header.Algorithm, jwkStr))
-		}
+		m.events.Notify("REGISTER", sess.UserID, sess.ID, "alg="+sess.Algorithm)
 
-		instruction := m.makeInstruction(sess)
-		challenge := &protocol.Challenge{Value: sess.Challenge} // Pre-cache the next challenge without session ID
-		SetChallenge(w, challenge)
-		m.setCookie(w, instruction.SessionIdentifier)
+		instruction := m.cookies.Instruction(sess)
+		w.Header().Add("Set-Cookie", m.cookies.Header(cookie, m.cfg.CookieTTL))
 
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(instruction)
+		_ = json.NewEncoder(w).Encode(instruction)
 	}
 }
 
@@ -190,47 +170,32 @@ func (m *Manager) RefreshHandler() http.HandlerFunc {
 			return
 		}
 
-		sessionID := ParseSessionID(r)
-		if sessionID == "" {
-			if cookie, err := r.Cookie(m.cfg.CookieName); err == nil {
-				sessionID = cookie.Value
-			}
-			if sessionID == "" {
-				http.Error(w, "missing session identification", http.StatusBadRequest)
-				return
-			}
-		}
-
-		sess, err := m.cfg.Store.Get(r.Context(), sessionID)
-		if err != nil {
-			http.Error(w, "invalid session", http.StatusUnauthorized)
+		if m.configErr != nil {
+			http.Error(w, "DBSC configuration unavailable", http.StatusServiceUnavailable)
 			return
 		}
-
-		if sess.State != session.StateBound {
-			http.Error(w, "session is not bound", http.StatusBadRequest)
+		origin, err := sessionauth.RequestOrigin(r.TLS != nil, r.Host, r.Header.Get("Origin"))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusForbidden)
 			return
 		}
-
-		_, _, err = ParseSessionResponse(r)
-		if err != nil {
-			challenge := &protocol.Challenge{Value: sess.Challenge, SessionID: sess.ID} // Restore ID so Chrome knows which session this challenge is for
-			SetChallenge(w, challenge)
+		id := ParseSessionID(r)
+		if id == "" {
+			http.Error(w, "missing or invalid session identifier", http.StatusBadRequest)
+			return
+		}
+		sess, cookie, err := sessionauth.Refresh(r.Context(), m.cfg.Store, id, origin,
+			protocol.DecodeRequestHeader(r.Header.Get("Secure-Session-Response")), m.lifetimes)
+		switch {
+		case errors.Is(err, sessionauth.ErrInvalidProof):
+			SetChallenge(w, &protocol.Challenge{Value: sess.Challenge, SessionID: sess.ID})
 			http.Error(w, "Secure-Session-Challenge issued", http.StatusForbidden)
 			return
-		}
-
-		sess.Challenge = generateChallenge()
-
-		if m.cfg.SessionTTL > 0 {
-			expiresAt := time.Now().Add(m.cfg.SessionTTL)
-			sess.ExpiresAt = &expiresAt
-		} else {
-			sess.ExpiresAt = nil
-		}
-
-		if err := m.cfg.Store.Update(r.Context(), sess); err != nil {
-			http.Error(w, "failed to renew session", http.StatusInternalServerError)
+		case errors.Is(err, session.ErrSessionNotFound):
+			http.Error(w, "invalid session", http.StatusUnauthorized)
+			return
+		case err != nil:
+			http.Error(w, "session renewal temporarily unavailable", http.StatusServiceUnavailable)
 			return
 		}
 
@@ -238,57 +203,15 @@ func (m *Manager) RefreshHandler() http.HandlerFunc {
 			m.cfg.Logger.Info("DBSC Session Refreshed", "user", sess.UserID, "session", sess.ID)
 		}
 		if m.cfg.OnEvent != nil {
-			m.cfg.OnEvent("REFRESH", sess.UserID, sess.ID, "session extended")
+			m.events.Notify("REFRESH", sess.UserID, sess.ID, "session extended")
 		}
 
-		instruction := m.makeInstruction(sess)
-		challenge := &protocol.Challenge{Value: sess.Challenge} // Pre-cache the next challenge without session ID
-		SetChallenge(w, challenge)
-		m.setCookie(w, sessionID)
+		instruction := m.cookies.Instruction(sess)
+		w.Header().Add("Set-Cookie", m.cookies.Header(cookie, m.cfg.CookieTTL))
 
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(instruction)
+		_ = json.NewEncoder(w).Encode(instruction)
 	}
-}
-
-// sameSiteToString converts http.SameSite to its string representation for instruction JSON.
-func sameSiteToString(s http.SameSite) string {
-	switch s {
-	case http.SameSiteLaxMode:
-		return "Lax"
-	case http.SameSiteStrictMode:
-		return "Strict"
-	case http.SameSiteNoneMode:
-		return "None"
-	default:
-		return "Lax"
-	}
-}
-
-// makeInstruction creates the instruction JSON for the browser.
-func (m *Manager) makeInstruction(sess *session.Session) *protocol.SessionInstruction {
-	return &protocol.SessionInstruction{
-		SessionIdentifier: sess.ID,
-		RefreshURL:        "/dbsc/refresh",
-		Scope:             &protocol.SessionScope{IncludeSite: false},
-		Credentials: []protocol.SessionCredential{
-			{Type: "cookie", Name: m.cfg.CookieName, Attributes: fmt.Sprintf("Path=%s; Secure; HttpOnly; SameSite=%s", m.cfg.CookiePath, sameSiteToString(m.cfg.SameSite))},
-		},
-	}
-}
-
-// setCookie injects the Set-Cookie header into the response.
-func (m *Manager) setCookie(w http.ResponseWriter, value string) {
-	http.SetCookie(w, &http.Cookie{
-		Name:     m.cfg.CookieName,
-		Value:    value,
-		Path:     m.cfg.CookiePath,
-		Domain:   m.cfg.CookieDomain,
-		Secure:   m.cfg.Secure,
-		HttpOnly: true,
-		SameSite: m.cfg.SameSite,
-		MaxAge:   int(m.cfg.CookieTTL.Seconds()),
-	})
 }
 
 // --- Header Helpers ---
@@ -303,27 +226,14 @@ func SetChallenge(w http.ResponseWriter, ch *protocol.Challenge) {
 	w.Header().Set(ch.HeaderName(), ch.Serialize())
 }
 
-// ParseSessionResponse parses the Secure-Session-Response request header.
+// ParseSessionResponse decodes the Secure-Session-Response request header without verification.
 func ParseSessionResponse(r *http.Request) (*protocol.ProofJWT, string, error) {
 	raw := r.Header.Get("Secure-Session-Response")
-	raw = trimQuotes(raw)
+	raw = protocol.DecodeRequestHeader(raw)
 	return protocol.DecodeProofJWT(raw)
 }
 
-// ParseSessionID parses the Sec-Secure-Session-Id request header.
+// ParseSessionID reads the DBSC identifier from the refresh request's structured header.
 func ParseSessionID(r *http.Request) string {
-	id := trimQuotes(r.Header.Get("Sec-Secure-Session-Id"))
-	if id == "" {
-		id = r.URL.Query().Get("session_id")
-	}
-	return id
-}
-
-// trimQuotes removes surrounding double quotes from structured header string values.
-func trimQuotes(s string) string {
-	s = strings.TrimSpace(s)
-	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
-		return s[1 : len(s)-1]
-	}
-	return s
+	return protocol.DecodeRequestHeader(r.Header.Get("Sec-Secure-Session-Id"))
 }

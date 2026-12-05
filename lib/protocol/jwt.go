@@ -77,6 +77,10 @@ func (p *ProofJWT) EncodeUnsigned() (string, error) {
 // DecodeProofJWT decodes a JWT string (header.payload.signature) into a ProofJWT.
 // It parses only the header and payload; the signature is returned separately.
 func DecodeProofJWT(token string) (*ProofJWT, string, error) {
+	return decodeProofJWT(token, false)
+}
+
+func decodeProofJWT(token string, verify bool) (*ProofJWT, string, error) {
 	parts := strings.SplitN(token, ".", 3)
 	if len(parts) < 2 {
 		return nil, "", fmt.Errorf("invalid JWT format: expected at least 2 parts, got %d", len(parts))
@@ -93,13 +97,18 @@ func DecodeProofJWT(token string) (*ProofJWT, string, error) {
 	}
 
 	var header ProofHeader
-	if err := json.Unmarshal(headerJSON, &header); err != nil {
-		return nil, "", fmt.Errorf("failed to unmarshal header: %w", err)
-	}
-
 	var payload ProofPayload
-	if err := json.Unmarshal(payloadJSON, &payload); err != nil {
-		return nil, "", fmt.Errorf("failed to unmarshal payload: %w", err)
+	if verify {
+		if err := decodeVerificationClaims(headerJSON, payloadJSON, &header, &payload); err != nil {
+			return nil, "", err
+		}
+	} else {
+		if err := json.Unmarshal(headerJSON, &header); err != nil {
+			return nil, "", fmt.Errorf("failed to unmarshal header: %w", err)
+		}
+		if err := json.Unmarshal(payloadJSON, &payload); err != nil {
+			return nil, "", fmt.Errorf("failed to unmarshal payload: %w", err)
+		}
 	}
 
 	var signature string
@@ -111,4 +120,31 @@ func DecodeProofJWT(token string) (*ProofJWT, string, error) {
 		Header:  header,
 		Payload: payload,
 	}, signature, nil
+}
+
+func decodeVerificationClaims(headerJSON, payloadJSON []byte, header *ProofHeader, payload *ProofPayload) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(headerJSON, &fields); err != nil {
+		return errInvalidProof
+	}
+	// DBSC uses the standard compact JWS signing input and requires no extensions.
+	if fields["crit"] != nil || fields["b64"] != nil {
+		return errInvalidProof
+	}
+	if err := json.Unmarshal(fields["alg"], &header.Algorithm); err != nil {
+		return errInvalidProof
+	}
+	if err := json.Unmarshal(fields["typ"], &header.Type); err != nil {
+		return errInvalidProof
+	}
+	header.JWK = fields["jwk"]
+
+	var claims map[string]json.RawMessage
+	if err := json.Unmarshal(payloadJSON, &claims); err != nil {
+		return errInvalidProof
+	}
+	if err := json.Unmarshal(claims["jti"], &payload.Challenge); err != nil {
+		return errInvalidProof
+	}
+	return nil
 }

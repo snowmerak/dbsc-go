@@ -4,7 +4,6 @@ import (
 	"crypto/tls"
 	"log"
 	"log/slog"
-	"strconv"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
@@ -21,7 +20,6 @@ func runFiberServer() {
 		CookieName: "session_id",
 		CookieTTL:  10 * time.Minute,
 		SessionTTL: 0,
-		Secure:     true,
 		Logger:     logger,
 		OnEvent:    addEvent,
 	})
@@ -58,11 +56,13 @@ func runFiberServer() {
 
 	// --- Event log API ---
 	app.Get("/api/events", func(c fiber.Ctx) error {
-		since, _ := strconv.Atoi(c.Query("since", "0"))
-		events := getEvents(since)
+		events, next, err := getEvents(c.Query("since"))
+		if err != nil {
+			return fiber.NewError(fiber.StatusBadRequest, err.Error())
+		}
 		return c.JSON(fiber.Map{
 			"events": events,
-			"total":  getEventCount(),
+			"total":  next,
 		})
 	})
 
@@ -77,11 +77,7 @@ func runFiberServer() {
 
 	// --- Protected resource ---
 	app.Get("/api/me", func(c fiber.Ctx) error {
-		sessionID := c.Cookies("session_id")
-		if sessionID == "" {
-			return fiber.NewError(fiber.StatusUnauthorized, "missing session cookie")
-		}
-		sess, err := store.Get(c.Context(), sessionID)
+		sess, err := dbscManager.GetSession(c)
 		if err != nil {
 			return fiber.NewError(fiber.StatusUnauthorized, "invalid session")
 		}

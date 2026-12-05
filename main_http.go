@@ -5,7 +5,6 @@ import (
 	"log"
 	"log/slog"
 	"net/http"
-	"strconv"
 	"time"
 
 	dbschttp "github.com/snowmerak/dbsc-go/lib/wrapper/http"
@@ -21,7 +20,6 @@ func runHTTPServer() {
 		CookieName: "session_id",
 		CookieTTL:  10 * time.Minute,
 		SessionTTL: 0,
-		Secure:     true,
 		Logger:     logger,
 		OnEvent:    addEvent,
 	})
@@ -48,10 +46,12 @@ func runHTTPServer() {
 
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		json.NewEncoder(w).Encode(map[string]string{
+		if err := json.NewEncoder(w).Encode(map[string]string{
 			"message":    "login successful",
 			"session_id": sess.ID,
-		})
+		}); err != nil {
+			logger.Debug("failed to write login response", "error", err)
+		}
 	})
 
 	// --- DBSC Endpoints ---
@@ -62,47 +62,47 @@ func runHTTPServer() {
 
 	// --- Event log API ---
 	mux.HandleFunc("GET /api/events", func(w http.ResponseWriter, r *http.Request) {
-		sinceStr := r.URL.Query().Get("since")
-		since := 0
-		if sinceStr != "" {
-			since, _ = strconv.Atoi(sinceStr)
+		events, next, err := getEvents(r.URL.Query().Get("since"))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
 		}
-		events := getEvents(since)
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{
+		if err := json.NewEncoder(w).Encode(map[string]any{
 			"events": events,
-			"total":  getEventCount(),
-		})
+			"total":  next,
+		}); err != nil {
+			logger.Debug("failed to write events response", "error", err)
+		}
 	})
 
 	// --- Status API ---
 	mux.HandleFunc("GET /api/status", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]string{
+		if err := json.NewEncoder(w).Encode(map[string]string{
 			"service": "dbsc-go",
 			"mode":    "net/http",
 			"status":  "running",
-		})
+		}); err != nil {
+			logger.Debug("failed to write status response", "error", err)
+		}
 	})
 
 	// --- Protected resource ---
 	mux.HandleFunc("GET /api/me", func(w http.ResponseWriter, r *http.Request) {
-		cookie, err := r.Cookie("session_id")
-		if err != nil || cookie.Value == "" {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
-		}
-		sess, err := store.Get(r.Context(), cookie.Value)
+		sess, err := dbscManager.GetSession(r)
 		if err != nil {
 			http.Error(w, "invalid session", http.StatusUnauthorized)
 			return
 		}
 
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]string{
+		if err := json.NewEncoder(w).Encode(map[string]string{
 			"user": sess.UserID,
 			"time": time.Now().Format("15:04:05"),
-		})
+		}); err != nil {
+			logger.Debug("failed to write protected response", "error", err)
+		}
 	})
 
 	// --- Serve static files (test UI) ---
