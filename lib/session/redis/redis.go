@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -20,7 +21,8 @@ type options struct {
 	prefix string
 }
 
-// WithPrefix sets a key prefix for all Redis keys.
+// WithPrefix sets the key prefix. In Redis Cluster it must include a nonempty
+// hash tag, such as "{dbsc}", so the session and its indexes share a slot.
 func WithPrefix(prefix string) Option {
 	return func(o *options) {
 		o.prefix = prefix
@@ -29,21 +31,31 @@ func WithPrefix(prefix string) Option {
 
 // Store is a Redis-backed session store using rueidis.
 type Store struct {
-	client  rueidis.Client
-	opts    options
-	pruning atomic.Bool
+	client    rueidis.Client
+	opts      options
+	layoutErr error
+	pruning   atomic.Bool
 }
 
 // New creates a new Redis session Store.
 func New(client rueidis.Client, opts ...Option) *Store {
-	s := &Store{client: client, opts: options{prefix: "dbsc"}}
+	s := &Store{client: client}
 	for _, opt := range opts {
 		opt(&s.opts)
 	}
 	if s.opts.prefix == "" {
 		s.opts.prefix = "dbsc"
 	}
+	if client.Mode() == rueidis.ClientModeCluster && !hasHashTag(s.opts.prefix) {
+		s.layoutErr = errors.New("redis session: Cluster requires WithPrefix with a nonempty Redis hash tag")
+	}
 	return s
+}
+
+func hasHashTag(prefix string) bool {
+	_, suffix, open := strings.Cut(prefix, "{")
+	tag, _, closed := strings.Cut(suffix, "}")
+	return open && closed && tag != ""
 }
 
 func (s *Store) sessionKey(id string) string {
@@ -54,85 +66,88 @@ func (s *Store) userKey(userID string) string {
 	return s.opts.prefix + ":user:" + userID
 }
 
-var deleteUnindexedSession = rueidis.NewLuaScriptNoSha(`
-if redis.call("GET", KEYS[1]) == ARGV[1] then
-	return redis.call("DEL", KEYS[1])
+func (s *Store) sessionKeys(id, userID string) []string {
+	return []string{s.sessionKey(id), s.userKey(userID), s.expiryIndexKey()}
+}
+
+const checkIndexTypes = `
+local userType = redis.call("TYPE", KEYS[2]).ok
+local expiryType = redis.call("TYPE", KEYS[3]).ok
+if (userType ~= "none" and userType ~= "set") or
+   (expiryType ~= "none" and expiryType ~= "zset") then
+	return redis.error_reply("invalid DBSC index key type")
 end
-return 0
+`
+
+var writeSession = rueidis.NewLuaScript(`
+local current = redis.call("GET", KEYS[1])
+if ARGV[1] == "create" then
+	if current then
+		return -3
+	end
+else
+	if not current then
+		return 0
+	end
+	local record = cjson.decode(current)
+	local challenge = record.challenge
+	if challenge == nil or challenge == cjson.null then
+		challenge = ""
+	end
+	if challenge ~= ARGV[2] then
+		return -1
+	end
+	if record.user_id ~= ARGV[3] then
+		return -2
+	end
+end
+` + checkIndexTypes + `
+if ARGV[5] == "" then
+	redis.call("SET", KEYS[1], ARGV[4])
+	redis.call("ZREM", KEYS[3], ARGV[7])
+else
+	redis.call("SET", KEYS[1], ARGV[4], "PXAT", ARGV[5])
+	redis.call("ZADD", KEYS[3], ARGV[5], ARGV[7])
+end
+redis.call("SADD", KEYS[2], ARGV[6])
+return 1
 `)
 
-// Create persists a new session to Redis without replacing an existing ID.
+// Create persists a new session and its indexes without replacing an existing ID.
 func (s *Store) Create(ctx context.Context, sess *session.Session) error {
-	data, err := json.Marshal(sess)
-	if err != nil {
-		return fmt.Errorf("redis session create: marshal: %w", err)
-	}
-	key := s.sessionKey(sess.ID)
-	set := s.client.B().Set().Key(key).Value(string(data)).Nx()
-	var cmd rueidis.Completed
-	if sess.ExpiresAt != nil {
-		ttl := max(time.Until(*sess.ExpiresAt), time.Millisecond)
-		cmd = set.Px(ttl).Build()
-	} else {
-		cmd = set.Build()
-	}
-	if err := s.client.Do(ctx, cmd).Error(); err != nil {
-		if rueidis.IsRedisNil(err) {
-			return session.ErrSessionAlreadyExists
-		}
-		return fmt.Errorf("redis session create: %w", err)
-	}
-
-	if err := s.indexSession(ctx, sess); err != nil {
-		// Do not remove a session that has changed since this create.
-		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
-		defer cancel()
-		deleted, rollbackErr := deleteUnindexedSession.Exec(cleanup, s.client, []string{key}, []string{string(data)}).AsInt64()
-		if rollbackErr == nil && deleted == 1 {
-			rollbackErr = s.removeStaleMember(cleanup, indexMember{ID: sess.ID, UserID: sess.UserID})
-		}
-		if rollbackErr != nil {
-			err = errors.Join(err, fmt.Errorf("redis session create rollback: %w", rollbackErr))
-		}
+	if err := s.write(ctx, "create", "", sess); err != nil {
 		return err
 	}
 	s.pruneInBackground()
 	return nil
 }
 
-// Get retrieves a session by ID from Redis.
+// Get retrieves a live session by ID from Redis.
 func (s *Store) Get(ctx context.Context, sessionID string) (*session.Session, error) {
 	resp := s.client.Do(ctx, s.client.B().Get().Key(s.sessionKey(sessionID)).Build())
-	if err := resp.Error(); err != nil {
-		if rueidis.IsRedisNil(err) {
-			return nil, session.ErrSessionNotFound
-		}
+	data, err := resp.AsBytes()
+	if rueidis.IsRedisNil(err) {
+		return nil, session.ErrSessionNotFound
+	}
+	if err != nil {
 		return nil, fmt.Errorf("redis session get: %w", err)
 	}
-
-	data, err := resp.AsBytes()
-	if err != nil {
-		return nil, fmt.Errorf("redis session get: bytes: %w", err)
-	}
-
 	var sess session.Session
 	if err := json.Unmarshal(data, &sess); err != nil {
 		return nil, fmt.Errorf("redis session get: unmarshal: %w", err)
 	}
-
+	if sess.ExpiresAt != nil && !time.Now().Before(*sess.ExpiresAt) {
+		return nil, session.ErrSessionNotFound
+	}
 	return &sess, nil
 }
 
-// GetByUserID retrieves all sessions belonging to a user.
+// GetByUserID retrieves all live sessions belonging to a user.
 func (s *Store) GetByUserID(ctx context.Context, userID string) ([]*session.Session, error) {
-	ids, err := s.client.Do(ctx, s.client.B().Smembers().Key(s.userKey(userID)).Build()).AsStrSlice()
+	ids, err := s.userSessions(ctx, userID)
 	if err != nil {
-		if rueidis.IsRedisNil(err) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("redis session getByUser: %w", err)
+		return nil, err
 	}
-
 	var sessions []*session.Session
 	for _, id := range ids {
 		sess, err := s.Get(ctx, id)
@@ -140,156 +155,116 @@ func (s *Store) GetByUserID(ctx context.Context, userID string) ([]*session.Sess
 			return nil, err
 		}
 		if sess == nil || sess.UserID != userID {
-			// Drop expired sessions and stale index entries from older stores.
-			s.client.Do(ctx, s.client.B().Srem().Key(s.userKey(userID)).Member(id).Build())
+			if err := s.reconcileMember(ctx, indexMember{ID: id, UserID: userID}); err != nil {
+				return nil, err
+			}
 			continue
 		}
 		sessions = append(sessions, sess)
 	}
-
 	return sessions, nil
+}
+
+func (s *Store) userSessions(ctx context.Context, userID string) ([]string, error) {
+	ids, err := s.client.Do(ctx, s.client.B().Smembers().Key(s.userKey(userID)).Build()).AsStrSlice()
+	if err != nil && !rueidis.IsRedisNil(err) {
+		return nil, fmt.Errorf("redis session index: list members: %w", err)
+	}
+	return ids, nil
 }
 
 // Update replaces a session if its challenge has not changed since it was read.
 func (s *Store) Update(ctx context.Context, sess *session.Session) error {
-	var ttlMillis string
-	if sess.ExpiresAt != nil {
-		ttl := max(time.Until(*sess.ExpiresAt), time.Millisecond)
-		ttlMillis = strconv.FormatInt(ttl.Milliseconds(), 10)
-	}
-	return s.writeIfChallenge(ctx, updateFromSnapshot, sess.Challenge, sess, ttlMillis)
+	return s.UpdateIfChallenge(ctx, sess.Challenge, sess)
 }
 
-const checkChallenge = `
-local current = redis.call("GET", KEYS[1])
-if not current then
-	return 0
-end
-local record = cjson.decode(current)
-local challenge = record.challenge
-if challenge == nil or challenge == cjson.null then
-	challenge = ""
-end
-if challenge ~= ARGV[1] then
-	return -1
-end
-if record.user_id ~= ARGV[4] then
-	return -2
-end
-`
-
-var updateFromSnapshot = rueidis.NewLuaScript(checkChallenge + `
-if ARGV[3] == "" then
-	redis.call("SET", KEYS[1], ARGV[2])
-else
-	redis.call("SET", KEYS[1], ARGV[2], "PX", ARGV[3])
-end
-return 1
-`)
-
-var updateIfChallenge = rueidis.NewLuaScript(checkChallenge + `
-redis.call("SET", KEYS[1], ARGV[2])
-if ARGV[3] ~= "" then
-	redis.call("PEXPIREAT", KEYS[1], ARGV[3])
-end
-return 1
-`)
-
-// UpdateIfChallenge atomically verifies and replaces the current challenge.
+// UpdateIfChallenge atomically verifies and replaces the current challenge and its index entries.
 func (s *Store) UpdateIfChallenge(ctx context.Context, expected string, sess *session.Session) error {
-	var expiresAt string
-	if sess.ExpiresAt != nil {
-		expiresAt = strconv.FormatInt(sess.ExpiresAt.UnixMilli(), 10)
-	}
-	return s.writeIfChallenge(ctx, updateIfChallenge, expected, sess, expiresAt)
+	return s.write(ctx, "update", expected, sess)
 }
 
-func (s *Store) writeIfChallenge(ctx context.Context, script *rueidis.Lua, expected string, sess *session.Session, expiry string) error {
+func (s *Store) write(ctx context.Context, action, expected string, sess *session.Session) error {
+	if s.layoutErr != nil {
+		return s.layoutErr
+	}
 	data, err := json.Marshal(sess)
 	if err != nil {
-		return fmt.Errorf("redis session update: marshal: %w", err)
+		return fmt.Errorf("redis session write: marshal: %w", err)
 	}
-	if err := s.trackExpiry(ctx, sess); err != nil {
-		return err
+	var expiry string
+	if sess.ExpiresAt != nil {
+		expiry = strconv.FormatInt(max(sess.ExpiresAt.UnixMilli(), 1), 10)
 	}
-	result, err := script.Exec(ctx, s.client, []string{s.sessionKey(sess.ID)},
-		[]string{expected, string(data), expiry, sess.UserID}).AsInt64()
+	member := indexMember{ID: sess.ID, UserID: sess.UserID}
+	result, err := writeSession.Exec(ctx, s.client, s.sessionKeys(sess.ID, sess.UserID),
+		[]string{action, expected, sess.UserID, string(data), expiry, sess.ID, member.encode()}).AsInt64()
 	if err != nil {
-		return fmt.Errorf("redis session update: %w", err)
+		return fmt.Errorf("redis session write: %w", err)
 	}
 	switch result {
 	case 1:
 		return nil
 	case 0:
 		return session.ErrSessionNotFound
+	case -1:
+		return session.ErrChallengeChanged
 	case -2:
 		return session.ErrSessionOwnerChanged
+	case -3:
+		return session.ErrSessionAlreadyExists
 	default:
-		return session.ErrChallengeChanged
+		return fmt.Errorf("redis session write: unexpected result %d", result)
 	}
 }
 
-// Delete removes a session by ID from Redis.
+var deleteIfOwned = rueidis.NewLuaScript(`
+local current = redis.call("GET", KEYS[1])
+` + checkIndexTypes + `
+if current and cjson.decode(current).user_id == ARGV[1] then
+	redis.call("DEL", KEYS[1])
+end
+redis.call("SREM", KEYS[2], ARGV[2])
+redis.call("ZREM", KEYS[3], ARGV[3])
+return 1
+`)
+
+// Delete removes a session by ID and clears its index entries.
 func (s *Store) Delete(ctx context.Context, sessionID string) error {
-	// Get session first to find userID for cleanup.
+	if s.layoutErr != nil {
+		return s.layoutErr
+	}
 	sess, err := s.Get(ctx, sessionID)
+	if err == session.ErrSessionNotFound {
+		return nil
+	}
 	if err != nil {
-		if err == session.ErrSessionNotFound {
-			return nil
-		}
 		return err
 	}
-
-	cmds := []rueidis.Completed{
-		s.client.B().Del().Key(s.sessionKey(sessionID)).Build(),
-		s.client.B().Srem().Key(s.userKey(sess.UserID)).Member(sessionID).Build(),
+	member := indexMember{ID: sessionID, UserID: sess.UserID}
+	if err := deleteIfOwned.Exec(ctx, s.client, s.sessionKeys(member.ID, member.UserID), member.deleteArgs()).Error(); err != nil {
+		return fmt.Errorf("redis session delete: %w", err)
 	}
-
-	for _, resp := range s.client.DoMulti(ctx, cmds...) {
-		if err := resp.Error(); err != nil {
-			return fmt.Errorf("redis session delete: %w", err)
-		}
-	}
-
 	return nil
 }
 
-var deleteIfOwned = rueidis.NewLuaScriptNoSha(`
-local current = redis.call("GET", KEYS[1])
-if current and cjson.decode(current).user_id == ARGV[1] then
-	return redis.call("DEL", KEYS[1])
-end
-return 0
-`)
-
-// DeleteByUserID removes all sessions belonging to a user.
+// DeleteByUserID removes the user's sessions from the membership snapshot.
 func (s *Store) DeleteByUserID(ctx context.Context, userID string) error {
-	ids, err := s.client.Do(ctx, s.client.B().Smembers().Key(s.userKey(userID)).Build()).AsStrSlice()
+	if s.layoutErr != nil {
+		return s.layoutErr
+	}
+	ids, err := s.userSessions(ctx, userID)
 	if err != nil {
-		if rueidis.IsRedisNil(err) {
-			return nil
-		}
-		return fmt.Errorf("redis session deleteByUser: %w", err)
+		return err
 	}
-
-	if len(ids) == 0 {
-		return nil
-	}
-
 	deletions := make([]rueidis.LuaExec, 0, len(ids))
 	for _, id := range ids {
-		deletions = append(deletions, rueidis.LuaExec{Keys: []string{s.sessionKey(id)}, Args: []string{userID}})
+		member := indexMember{ID: id, UserID: userID}
+		deletions = append(deletions, rueidis.LuaExec{Keys: s.sessionKeys(id, userID), Args: member.deleteArgs()})
 	}
 	for _, resp := range deleteIfOwned.ExecMulti(ctx, s.client, deletions...) {
 		if err := resp.Error(); err != nil {
 			return fmt.Errorf("redis session deleteByUser: %w", err)
 		}
-	}
-
-	// Keep sessions created after the snapshot in the user's index.
-	// If a deletion failed, leave the index intact so callers can retry.
-	if err := s.client.Do(ctx, s.client.B().Srem().Key(s.userKey(userID)).Member(ids...).Build()).Error(); err != nil {
-		return fmt.Errorf("redis session deleteByUser: remove index members: %w", err)
 	}
 	return nil
 }

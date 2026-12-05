@@ -1,6 +1,7 @@
 package sqlite
 
 import (
+	"context"
 	"database/sql"
 	"path/filepath"
 	"strings"
@@ -94,4 +95,61 @@ func TestCreateRejectsDuplicateID(t *testing.T) {
 		t.Fatalf("session after duplicate create = %+v, %v", got, err)
 	}
 
+}
+
+func TestUpdateChecksExpiryAfterWaitingForConnection(t *testing.T) {
+	store, err := New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	expires := time.Now().Add(150 * time.Millisecond)
+	sess := &session.Session{ID: session.NewID(), UserID: "alice", ExpiresAt: &expires}
+	if err := store.Create(ctx, sess); err != nil {
+		t.Fatal(err)
+	}
+
+	conn, err := store.db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	waitCount := store.db.Stats().WaitCount
+	next := *sess
+	next.ExpiresAt = nil
+	finished := make(chan error, 1)
+	go func() { finished <- store.Update(ctx, &next) }()
+
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for store.db.Stats().WaitCount == waitCount {
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+			t.Fatal("update never waited for SQLite connection")
+		}
+	}
+	if !time.Now().Before(expires) {
+		t.Fatal("session expired before the test observed the waiting update")
+	}
+	timer := time.NewTimer(time.Until(expires))
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-finished:
+		if err != session.ErrSessionNotFound {
+			t.Fatalf("expired session update returned %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
 }

@@ -1,6 +1,7 @@
 package wrapper_test
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -8,18 +9,23 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/redis/rueidis"
 	"github.com/snowmerak/dbsc-go/lib/protocol"
 	"github.com/snowmerak/dbsc-go/lib/session"
 	"github.com/snowmerak/dbsc-go/lib/session/inmemory"
+	redissession "github.com/snowmerak/dbsc-go/lib/session/redis"
 	"github.com/snowmerak/dbsc-go/lib/session/sqlite"
 	dbscfiber "github.com/snowmerak/dbsc-go/lib/wrapper/fiber"
 	dbschttp "github.com/snowmerak/dbsc-go/lib/wrapper/http"
@@ -27,37 +33,8 @@ import (
 
 func TestSessionCredentials(t *testing.T) {
 	t.Run("net/http with memory store", func(t *testing.T) {
-		store := inmemory.New()
-		manager := dbschttp.New(dbschttp.Config{Store: store})
-		mux := http.NewServeMux()
-		mux.HandleFunc("POST /login", func(w http.ResponseWriter, r *http.Request) {
-			sess, err := manager.InitiateSession(w, r, "alice")
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
-				return
-			}
-			_, _ = io.WriteString(w, sess.ID)
-		})
-		mux.HandleFunc("POST /dbsc/register", manager.RegisterHandler())
-		mux.HandleFunc("POST /dbsc/refresh", manager.RefreshHandler())
-		mux.HandleFunc("GET /me", func(w http.ResponseWriter, r *http.Request) {
-			if _, err := manager.GetSession(r); err != nil {
-				w.WriteHeader(http.StatusUnauthorized)
-				return
-			}
-			w.WriteHeader(http.StatusNoContent)
-		})
-		plain := httptest.NewRecorder()
-		mux.ServeHTTP(plain, httptest.NewRequest(http.MethodPost, "http://example.com/login", nil))
-		expectStatus(t, plain.Result(), http.StatusInternalServerError)
-		if len(plain.Result().Cookies()) != 0 {
-			t.Fatal("plain HTTP login issued a cookie")
-		}
-		server := httptest.NewTLSServer(mux)
-		t.Cleanup(server.Close)
-		checkSessionCredentials(t, store, server.URL, server.Client().Do)
+		checkHTTP(t, inmemory.New())
 	})
-
 	t.Run("Fiber with SQLite store", func(t *testing.T) {
 		path := filepath.ToSlash(filepath.Join(t.TempDir(), "sessions.sqlite"))
 		store, err := sqlite.New("file:" + path + "?_pragma=busy_timeout(5000)")
@@ -69,48 +46,115 @@ func TestSessionCredentials(t *testing.T) {
 				t.Error(err)
 			}
 		})
-
-		app := fiber.New()
-		manager := dbscfiber.New(dbscfiber.Config{Store: store})
-		app.Post("/login", func(c fiber.Ctx) error {
-			sess, err := manager.InitiateSession(c, "alice")
-			if err != nil {
-				return err
-			}
-			return c.SendString(sess.ID)
-		})
-		app.Post("/dbsc/register", manager.RegisterHandler())
-		app.Post("/dbsc/refresh", manager.RefreshHandler())
-		app.Get("/me", func(c fiber.Ctx) error {
-			if _, err := manager.GetSession(c); err != nil {
-				return fiber.ErrUnauthorized
-			}
-			return c.SendStatus(http.StatusNoContent)
-		})
-		reference := httptest.NewTLSServer(nil)
-		t.Cleanup(reference.Close)
-		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		checkFiber(t, store)
+	})
+	t.Run("live Redis", func(t *testing.T) {
+		address := os.Getenv("DBSC_TEST_REDIS_ADDRESS")
+		if address == "" {
+			t.Skip("set DBSC_TEST_REDIS_ADDRESS to run the Redis integration test")
+		}
+		client, err := rueidis.NewClient(rueidis.ClientOption{InitAddress: []string{address}})
 		if err != nil {
 			t.Fatal(err)
 		}
-		tlsListener := tls.NewListener(listener, reference.TLS.Clone())
-		done := make(chan error, 1)
-		go func() {
-			done <- app.Listener(tlsListener, fiber.ListenConfig{DisableStartupMessage: true})
-		}()
-		t.Cleanup(func() {
-			if err := app.ShutdownWithTimeout(5 * time.Second); err != nil {
-				t.Error(err)
-			}
-			if err := <-done; err != nil {
-				t.Error(err)
-			}
+		t.Cleanup(client.Close)
+		t.Run("net/http", func(t *testing.T) {
+			checkHTTP(t, redissession.New(client, redissession.WithPrefix("{dbsc-wrapper-test:"+session.NewID()+"}")))
 		})
-		checkSessionCredentials(t, store, "https://"+listener.Addr().String(), reference.Client().Do)
+		t.Run("Fiber", func(t *testing.T) {
+			checkFiber(t, redissession.New(client, redissession.WithPrefix("{dbsc-wrapper-test:"+session.NewID()+"}")))
+		})
 	})
 }
 
-func checkSessionCredentials(t *testing.T, store session.Store, origin string, serve func(*http.Request) (*http.Response, error)) {
+type readFaultStore struct {
+	session.Store
+	failNextRead atomic.Bool
+}
+
+func (s *readFaultStore) Get(ctx context.Context, id string) (*session.Session, error) {
+	if s.failNextRead.Swap(false) {
+		return nil, errors.New("temporary session store read failure")
+	}
+	return s.Store.Get(ctx, id)
+}
+
+func checkHTTP(t *testing.T, backend session.Store) {
+	t.Helper()
+	store := &readFaultStore{Store: backend}
+	manager := dbschttp.New(dbschttp.Config{Store: store})
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /login", func(w http.ResponseWriter, r *http.Request) {
+		sess, err := manager.InitiateSession(w, r, "alice")
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		_, _ = io.WriteString(w, sess.ID)
+	})
+	mux.HandleFunc("POST /dbsc/register", manager.RegisterHandler())
+	mux.HandleFunc("POST /dbsc/refresh", manager.RefreshHandler())
+	mux.HandleFunc("GET /me", func(w http.ResponseWriter, r *http.Request) {
+		if _, err := manager.GetSession(r); err != nil {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	plain := httptest.NewRecorder()
+	mux.ServeHTTP(plain, httptest.NewRequest(http.MethodPost, "http://example.com/login", nil))
+	expectStatus(t, plain.Result(), http.StatusInternalServerError)
+	if len(plain.Result().Cookies()) != 0 {
+		t.Fatal("plain HTTP login issued a cookie")
+	}
+	server := httptest.NewTLSServer(mux)
+	t.Cleanup(server.Close)
+	checkSessionCredentials(t, store, server.URL, server.Client().Do)
+}
+
+func checkFiber(t *testing.T, backend session.Store) {
+	t.Helper()
+	store := &readFaultStore{Store: backend}
+	app := fiber.New()
+	manager := dbscfiber.New(dbscfiber.Config{Store: store})
+	app.Post("/login", func(c fiber.Ctx) error {
+		sess, err := manager.InitiateSession(c, "alice")
+		if err != nil {
+			return err
+		}
+		return c.SendString(sess.ID)
+	})
+	app.Post("/dbsc/register", manager.RegisterHandler())
+	app.Post("/dbsc/refresh", manager.RefreshHandler())
+	app.Get("/me", func(c fiber.Ctx) error {
+		if _, err := manager.GetSession(c); err != nil {
+			return fiber.ErrUnauthorized
+		}
+		return c.SendStatus(http.StatusNoContent)
+	})
+	reference := httptest.NewTLSServer(nil)
+	t.Cleanup(reference.Close)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlsListener := tls.NewListener(listener, reference.TLS.Clone())
+	done := make(chan error, 1)
+	go func() {
+		done <- app.Listener(tlsListener, fiber.ListenConfig{DisableStartupMessage: true})
+	}()
+	t.Cleanup(func() {
+		if err := app.ShutdownWithTimeout(5 * time.Second); err != nil {
+			t.Error(err)
+		}
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	})
+	checkSessionCredentials(t, store, "https://"+listener.Addr().String(), reference.Client().Do)
+}
+
+func checkSessionCredentials(t *testing.T, store *readFaultStore, origin string, serve func(*http.Request) (*http.Response, error)) {
 	t.Helper()
 
 	request := func(method, path, id, proof string, cookie *http.Cookie, modify ...func(*http.Request)) *http.Response {
@@ -203,6 +247,12 @@ func checkSessionCredentials(t *testing.T, store session.Store, origin string, s
 
 	registration := signProof(t, device, active.Challenge, true)
 	boundCookie := issuedCookie(t, request(http.MethodPost, "/dbsc/register", "", registration, initial))
+	store.failNextRead.Store(true)
+	unavailable := request(http.MethodPost, "/dbsc/refresh", id, "", nil)
+	expectStatus(t, unavailable, http.StatusServiceUnavailable)
+	if len(unavailable.Cookies()) != 0 {
+		t.Fatal("temporary store lookup failure issued a cookie")
+	}
 	expectStatus(t, request(http.MethodGet, "/me", "", "", initial), http.StatusUnauthorized)
 
 	ownerSnapshot := load(id)

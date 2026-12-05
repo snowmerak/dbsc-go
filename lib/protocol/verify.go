@@ -71,10 +71,10 @@ func verifyRefreshKey(token, challenge string, jwk json.RawMessage, algorithm st
 
 func decodeSignedProof(token, challenge string) (*ProofJWT, error) {
 	const maxProofSize = 16 * 1024
-	if len(token) > maxProofSize || strings.Count(token, ".") != 2 {
+	if len(token) > maxProofSize || strings.Count(token, ".") != 2 || !validRequestValue(token) {
 		return nil, errInvalidProof
 	}
-	proof, signature, err := DecodeProofJWT(token)
+	proof, signature, err := decodeProofJWT(token, true)
 	if err != nil || signature == "" || proof.Header.Type != "dbsc+jwt" ||
 		challenge == "" || proof.Payload.Challenge != challenge {
 		return nil, errInvalidProof

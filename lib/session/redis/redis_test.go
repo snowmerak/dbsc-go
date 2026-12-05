@@ -22,7 +22,7 @@ func newRedisTestStore(t *testing.T) *Store {
 	}
 	t.Cleanup(client.Close)
 
-	return New(client, WithPrefix("dbsc-store-test:"+session.NewID()))
+	return New(client, WithPrefix("{dbsc-store-test:"+session.NewID()+"}"))
 }
 
 func TestDeleteByUserIDKeepsConcurrentSessionIndexed(t *testing.T) {
@@ -281,5 +281,78 @@ func TestRebuildUserIndex(t *testing.T) {
 	}
 	if _, err := store.Get(ctx, sess.ID); err != session.ErrSessionNotFound {
 		t.Fatalf("session lookup after owner revocation returned %v", err)
+	}
+}
+
+func TestIndexWritesFollowSessionMutation(t *testing.T) {
+	store := newRedisTestStore(t)
+	ctx := t.Context()
+	deadline := time.Now().Add(time.Hour)
+	pending := &session.Session{ID: session.NewID(), UserID: "alice", Challenge: "current", ExpiresAt: &deadline}
+	if err := store.Create(ctx, pending); err != nil {
+		t.Fatal(err)
+	}
+	member := (indexMember{ID: pending.ID, UserID: pending.UserID}).encode()
+	score := func() int64 {
+		t.Helper()
+		got, err := store.client.Do(ctx, store.client.B().Zscore().Key(store.expiryIndexKey()).Member(member).Build()).AsInt64()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	before := score()
+	changed := *pending
+	extended := deadline.Add(time.Hour)
+	changed.ExpiresAt = &extended
+	if err := store.UpdateIfChallenge(ctx, "old challenge", &changed); err != session.ErrChallengeChanged {
+		t.Fatalf("stale write = %v", err)
+	}
+	if got := score(); got != before {
+		t.Fatalf("expiry after rejected update = %d, want %d", got, before)
+	}
+	if err := store.UpdateIfChallenge(ctx, pending.Challenge, &changed); err != nil {
+		t.Fatal(err)
+	}
+	if got := score(); got <= before {
+		t.Fatalf("expiry was not extended: %d <= %d", got, before)
+	}
+
+	if err := store.Delete(ctx, pending.ID); err != nil {
+		t.Fatal(err)
+	}
+	_, err := store.client.Do(ctx, store.client.B().Zscore().Key(store.expiryIndexKey()).Member(member).Build()).AsInt64()
+	if !rueidis.IsRedisNil(err) {
+		t.Fatalf("expiry after individual deletion = %v, want no entry", err)
+	}
+	if err := store.Create(ctx, pending); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DeleteByUserID(ctx, pending.UserID); err != nil {
+		t.Fatal(err)
+	}
+	count, err := store.client.Do(ctx, store.client.B().Zcard().Key(store.expiryIndexKey()).Build()).AsInt64()
+	if err != nil || count != 0 {
+		t.Fatalf("expiry entries after deletion = %d, %v", count, err)
+	}
+}
+
+func TestCreateRemainsUnchangedWhenIndexIsUnavailable(t *testing.T) {
+	store := newRedisTestStore(t)
+	ctx := t.Context()
+	deadline := time.Now().Add(time.Hour)
+	sess := &session.Session{ID: session.NewID(), UserID: "alice", ExpiresAt: &deadline}
+	if err := store.client.Do(ctx, store.client.B().Set().Key(store.expiryIndexKey()).Value("unavailable").Build()).Error(); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Create(ctx, sess); err == nil {
+		t.Fatal("creation succeeded with an unavailable index")
+	}
+	if _, err := store.Get(ctx, sess.ID); err != session.ErrSessionNotFound {
+		t.Fatalf("lookup after rejected create returned %v", err)
+	}
+	indexed, err := store.GetByUserID(ctx, sess.UserID)
+	if err != nil || len(indexed) != 0 {
+		t.Fatalf("memberships after rejected create = %d, %v", len(indexed), err)
 	}
 }

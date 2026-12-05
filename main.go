@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"errors"
 	"flag"
 	"log"
@@ -97,13 +96,6 @@ func getEvents(cursor string) ([]Event, int, error) {
 	}
 	events, next := eventLog.since(since)
 	return events, next, nil
-}
-
-// --- JSON helpers ---
-
-func toJSON(v any) string {
-	b, _ := json.Marshal(v)
-	return string(b)
 }
 
 // TLS cert/key paths.

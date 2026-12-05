@@ -19,31 +19,48 @@ type indexMember struct {
 	UserID string
 }
 
+func (m indexMember) encode() string {
+	// Both fields are strings, which encoding/json always marshals.
+	data, _ := json.Marshal(m)
+	return string(data)
+}
+
+func (m indexMember) deleteArgs() []string {
+	return []string{m.UserID, m.ID, m.encode()}
+}
+
 func (s *Store) expiryIndexKey() string {
 	return s.opts.prefix + ":user-index-expiry"
 }
 
-func (s *Store) indexSession(ctx context.Context, sess *session.Session) error {
-	if err := s.client.Do(ctx, s.client.B().Sadd().Key(s.userKey(sess.UserID)).Member(sess.ID).Build()).Error(); err != nil {
-		return fmt.Errorf("redis session index: add member: %w", err)
-	}
-	// Queue cleanup after membership exists so a concurrent prune cannot
-	// finish the new entry before it can remove the membership.
-	return s.trackExpiry(ctx, sess)
-}
+// Recheck the authoritative record and its TTL in the same operation as index
+// repair. This also handles a recreated ID or an expiry extended by a refresh.
+var reconcileUserMember = rueidis.NewLuaScript(`
+local current = redis.call("GET", KEYS[1])
+` + checkIndexTypes + `
+if current and cjson.decode(current).user_id == ARGV[1] then
+	local ttl = redis.call("PTTL", KEYS[1])
+	redis.call("SADD", KEYS[2], ARGV[2])
+	if ttl >= 0 then
+		local now = redis.call("TIME")
+		local deadline = tonumber(now[1]) * 1000 + math.floor(tonumber(now[2]) / 1000) + math.max(ttl, 1)
+		redis.call("ZADD", KEYS[3], deadline, ARGV[3])
+	else
+		redis.call("ZREM", KEYS[3], ARGV[3])
+	end
+else
+	redis.call("SREM", KEYS[2], ARGV[2])
+	redis.call("ZREM", KEYS[3], ARGV[3])
+end
+return 1
+`)
 
-func (s *Store) trackExpiry(ctx context.Context, sess *session.Session) error {
-	if sess.ExpiresAt == nil {
-		return nil
+func (s *Store) reconcileMember(ctx context.Context, member indexMember) error {
+	if s.layoutErr != nil {
+		return s.layoutErr
 	}
-	member, err := json.Marshal(indexMember{ID: sess.ID, UserID: sess.UserID})
-	if err != nil {
-		return err
-	}
-	score := float64(max(sess.ExpiresAt.UnixMilli(), time.Now().UnixMilli()+1))
-	if err := s.client.Do(ctx, s.client.B().Zadd().Key(s.expiryIndexKey()).
-		ScoreMember().ScoreMember(score, string(member)).Build()).Error(); err != nil {
-		return fmt.Errorf("redis session index: track expiry: %w", err)
+	if err := reconcileUserMember.Exec(ctx, s.client, s.sessionKeys(member.ID, member.UserID), member.deleteArgs()).Error(); err != nil {
+		return fmt.Errorf("redis session index: reconcile member: %w", err)
 	}
 	return nil
 }
@@ -57,85 +74,41 @@ func (s *Store) pruneInBackground() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 
-		// Leave failed entries queued for a later cleanup attempt.
+		// Failed entries stay in the queue for the next cleanup attempt.
 		_ = s.PruneExpiredIndexes(ctx)
 	}()
 }
 
 // PruneExpiredIndexes processes a bounded batch of due membership expirations.
-// It checks the stored session because successful refresh can extend its lifetime.
 func (s *Store) PruneExpiredIndexes(ctx context.Context) error {
-	now := time.Now()
-	key := s.expiryIndexKey()
-	entries, err := s.client.Do(ctx, s.client.B().Zrangebyscore().Key(key).
-		Min("-inf").Max(strconv.FormatInt(now.UnixMilli(), 10)).
-		Withscores().Limit(0, indexCleanupBatch).Build()).AsZScores()
+	if s.layoutErr != nil {
+		return s.layoutErr
+	}
+	now := strconv.FormatInt(time.Now().UnixMilli(), 10)
+	entries, err := s.client.Do(ctx, s.client.B().Zrangebyscore().Key(s.expiryIndexKey()).
+		Min("-inf").Max(now).Limit(0, indexCleanupBatch).Build()).AsStrSlice()
 	if err != nil {
 		return fmt.Errorf("redis session index: find expired entries: %w", err)
 	}
-
 	for _, entry := range entries {
 		var member indexMember
-		if err := json.Unmarshal([]byte(entry.Member), &member); err != nil {
+		if err := json.Unmarshal([]byte(entry), &member); err != nil {
 			return fmt.Errorf("redis session index: decode expiry member: %w", err)
 		}
-		current, err := s.Get(ctx, member.ID)
-		if err != nil && err != session.ErrSessionNotFound {
+		if err := s.reconcileMember(ctx, member); err != nil {
 			return err
 		}
-		var next string
-		switch {
-		case current == nil || current.UserID != member.UserID:
-			if err := s.removeStaleMember(ctx, member); err != nil {
-				return err
-			}
-		case current.ExpiresAt != nil:
-			// Redis may still have the key briefly after the stored deadline.
-			next = strconv.FormatInt(max(current.ExpiresAt.UnixMilli(), now.Add(time.Second).UnixMilli()), 10)
-		}
-
-		if err := finishIndexExpiry.Exec(ctx, s.client, []string{key},
-			[]string{entry.Member, strconv.FormatFloat(entry.Score, 'f', -1, 64), next}).Error(); err != nil {
-			return fmt.Errorf("redis session index: finish expiry cleanup: %w", err)
-		}
 	}
 	return nil
 }
 
-var finishIndexExpiry = rueidis.NewLuaScriptNoSha(`
-local score = redis.call("ZSCORE", KEYS[1], ARGV[1])
-if not score or tonumber(score) ~= tonumber(ARGV[2]) then
-	return 0
-end
-if ARGV[3] == "" then
-	return redis.call("ZREM", KEYS[1], ARGV[1])
-end
-return redis.call("ZADD", KEYS[1], ARGV[3], ARGV[1])
-`)
-
-func (s *Store) removeStaleMember(ctx context.Context, member indexMember) error {
-	if err := s.client.Do(ctx, s.client.B().Srem().Key(s.userKey(member.UserID)).
-		Member(member.ID).Build()).Error(); err != nil {
-		return fmt.Errorf("redis session index: remove member: %w", err)
-	}
-
-	// Preserve membership if the ID was recreated while cleanup was in progress.
-	current, err := s.Get(ctx, member.ID)
-	if err == session.ErrSessionNotFound {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if current.UserID == member.UserID {
-		return s.indexSession(ctx, current)
-	}
-	return nil
-}
-
-// RebuildUserIndex repairs indexes written by older stores. Run it before relying
-// on user-wide revocation during an upgrade. It can be restarted after an error.
+// RebuildUserIndex restores membership from live session records and removes
+// stale membership. It is safe to restart. Run it through completion before
+// relying on account-wide revocation following an upgrade from a legacy store.
 func (s *Store) RebuildUserIndex(ctx context.Context) error {
+	if s.layoutErr != nil {
+		return s.layoutErr
+	}
 	if err := s.scanKeys(ctx, s.sessionKey(""), func(id string) error {
 		sess, err := s.Get(ctx, id)
 		if err == session.ErrSessionNotFound {
@@ -144,7 +117,7 @@ func (s *Store) RebuildUserIndex(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		return s.indexSession(ctx, sess)
+		return s.reconcileMember(ctx, indexMember{ID: id, UserID: sess.UserID})
 	}); err != nil {
 		return err
 	}
@@ -157,14 +130,8 @@ func (s *Store) RebuildUserIndex(ctx context.Context) error {
 				return fmt.Errorf("redis session index: scan user members: %w", err)
 			}
 			for _, id := range page.Elements {
-				sess, err := s.Get(ctx, id)
-				if err != nil && err != session.ErrSessionNotFound {
+				if err := s.reconcileMember(ctx, indexMember{ID: id, UserID: userID}); err != nil {
 					return err
-				}
-				if sess == nil || sess.UserID != userID {
-					if err := s.removeStaleMember(ctx, indexMember{ID: id, UserID: userID}); err != nil {
-						return err
-					}
 				}
 			}
 			if page.Cursor == 0 {

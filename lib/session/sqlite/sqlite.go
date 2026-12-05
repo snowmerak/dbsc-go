@@ -3,12 +3,14 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"time"
 
-	_ "modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite"
 
 	"github.com/snowmerak/dbsc-go/lib/session"
 )
@@ -31,6 +33,26 @@ CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
 `
 
+// Evaluate the deadline when SQLite executes the statement, after any wait
+// for a write lock. This also preserves the precision of legacy timestamps.
+func init() {
+	sqlite3.MustRegisterScalarFunction("dbsc_session_unexpired", 1,
+		func(_ *sqlite3.FunctionContext, args []driver.Value) (driver.Value, error) {
+			if args[0] == nil {
+				return true, nil
+			}
+			value, ok := args[0].(string)
+			if !ok {
+				return nil, fmt.Errorf("sqlite session deadline: unexpected type %T", args[0])
+			}
+			deadline, err := time.Parse(time.RFC3339Nano, value)
+			if err != nil {
+				return nil, fmt.Errorf("sqlite session deadline: %w", err)
+			}
+			return time.Now().Before(deadline), nil
+		})
+}
+
 // Store is a SQLite-backed session store using modernc.org/sqlite.
 type Store struct {
 	db          *sql.DB
@@ -46,6 +68,10 @@ func New(dsn string) (*Store, error) {
 		return nil, fmt.Errorf("sqlite session: open: %w", err)
 	}
 
+	// A private in-memory database belongs to the connection that opened it.
+	if dsn == "" || dsn == ":memory:" || strings.HasPrefix(dsn, "file::memory:") {
+		db.SetMaxOpenConns(1)
+	}
 	if err := migrate(db); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("sqlite session: migrate: %w", err)
@@ -154,7 +180,7 @@ func (s *Store) Get(ctx context.Context, sessionID string) (*session.Session, er
 	}
 
 	if sess.ExpiresAt != nil && !time.Now().Before(*sess.ExpiresAt) {
-		_ = s.deleteExpired(ctx, sessionID, time.Now())
+		_ = s.deleteExpired(ctx, sessionID)
 		return nil, session.ErrSessionNotFound
 	}
 
@@ -187,12 +213,16 @@ func (s *Store) GetByUserID(ctx context.Context, userID string) ([]*session.Sess
 		sessions = append(sessions, sess)
 	}
 
-	// Clean up expired sessions.
-	for _, id := range expiredIDs {
-		_ = s.deleteExpired(ctx, id, now)
+	if err := rows.Close(); err != nil {
+		return nil, err
 	}
-
-	return sessions, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for _, id := range expiredIDs {
+		_ = s.deleteExpired(ctx, id)
+	}
+	return sessions, nil
 }
 
 // Update replaces a session if its challenge has not changed since it was read.
@@ -214,10 +244,10 @@ func (s *Store) UpdateIfChallenge(ctx context.Context, expected string, sess *se
 
 	result, err := s.db.ExecContext(ctx,
 		`UPDATE sessions SET state=?, public_key=?, algorithm=?, challenge=?, challenge_expires_at=?, cookie=?, expires_at=?
-		 WHERE id=? AND user_id=? AND COALESCE(challenge, '')=? AND (expires_at IS NULL OR julianday(expires_at)>julianday(?))`,
+		 WHERE id=? AND user_id=? AND COALESCE(challenge, '')=? AND dbsc_session_unexpired(expires_at)`,
 		string(sess.State), nullableJSON(sess.PublicKey), sess.Algorithm,
 		sess.Challenge, challengeDeadline(sess), string(cookie), expiresAt, sess.ID, sess.UserID,
-		expected, time.Now().UTC().Format(time.RFC3339Nano),
+		expected,
 	)
 	if err != nil {
 		return fmt.Errorf("sqlite session update: %w", err)
@@ -239,8 +269,8 @@ func (s *Store) UpdateIfChallenge(ctx context.Context, expected string, sess *se
 	return session.ErrChallengeChanged
 }
 
-func (s *Store) deleteExpired(ctx context.Context, id string, now time.Time) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE id=? AND julianday(expires_at)<=julianday(?)`, id, now.UTC().Format(time.RFC3339Nano))
+func (s *Store) deleteExpired(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE id=? AND NOT dbsc_session_unexpired(expires_at)`, id)
 	return err
 }
 

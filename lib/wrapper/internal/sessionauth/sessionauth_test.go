@@ -1,6 +1,9 @@
 package sessionauth
 
 import (
+	"context"
+	"net/http"
+	"strings"
 	"testing"
 	"time"
 	"unsafe"
@@ -59,5 +62,56 @@ func TestPendingSessionUsesEarlierCookieOrSessionDeadline(t *testing.T) {
 				t.Fatalf("pending session deadline = %v, want %v", sess.ExpiresAt, want)
 			}
 		})
+	}
+}
+
+func TestRefreshContinuesWithWinningChallenge(t *testing.T) {
+	const origin = "https://example.com"
+	store := &competingChallengeStore{Store: inmemory.New()}
+	sess := &session.Session{
+		ID: session.NewID(), UserID: "alice", State: session.StateBound,
+		Challenge: "consumed", Cookie: &session.CookieCredential{Origin: origin},
+	}
+	if err := store.Create(t.Context(), sess); err != nil {
+		t.Fatal(err)
+	}
+	got, cookie, err := Refresh(t.Context(), store, sess.ID, origin, "", Lifetimes{Challenge: time.Minute})
+	if err != ErrInvalidProof || cookie != "" || got == nil || got.Challenge != "winning challenge" {
+		t.Fatalf("outcome after competing refresh = %v, challenge available = %t", err, got != nil)
+	}
+}
+
+type competingChallengeStore struct {
+	session.Store
+}
+
+func (s *competingChallengeStore) UpdateIfChallenge(ctx context.Context, expected string, next *session.Session) error {
+	winner := *next
+	winner.Challenge = "winning challenge"
+	if err := s.Store.UpdateIfChallenge(ctx, expected, &winner); err != nil {
+		return err
+	}
+	return session.ErrChallengeChanged
+}
+
+func TestCookieSettingsMatchRefreshInstruction(t *testing.T) {
+	cookies, err := (CookieSettings{
+		Path: "/app", RegistrationPath: "/app/dbsc/register", RefreshPath: "/app/dbsc/refresh",
+		SameSite: http.SameSiteDefaultMode,
+	}).WithDefaults()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess := &session.Session{Cookie: &session.CookieCredential{Origin: "https://example.com"}}
+	instruction := cookies.Instruction(sess)
+	_, attributes, _ := strings.Cut(cookies.Header("cookie", time.Minute), "; ")
+	issuedAttributes := strings.Replace(attributes, "; Max-Age=60", "", 1)
+	if strings.Contains(instruction.Credentials[0].Attributes, "SameSite") ||
+		issuedAttributes != instruction.Credentials[0].Attributes ||
+		instruction.RefreshURL != "/app/dbsc/refresh" {
+		t.Fatalf("issued cookie and refresh instruction differ: %q, %q", issuedAttributes, instruction.Credentials[0].Attributes)
+	}
+	if _, err := (CookieSettings{Path: "/app"}).WithDefaults(); err == nil {
+		t.Fatal("cookie path outside registration endpoint was accepted")
 	}
 }

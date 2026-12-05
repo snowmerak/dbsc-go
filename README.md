@@ -25,6 +25,10 @@ DBSC binds user web sessions to their specific device using a secure hardware en
 
 `ChallengeTTL` defaults to two minutes. The wrappers accept the W3C structured strings and Chrome's unquoted request values. [W3C server considerations](https://w3c.github.io/webappsec-dbsc/#server-considerations) · [Chrome implementation steps](https://developer.chrome.com/docs/web-platform/device-bound-session-credentials#implementation_steps)
 
+The refresh handler distinguishes a missing or expired session from a transient storage error. A transient error returns `503`, so the browser can retry refresh. When a concurrent request wins a challenge update, the handler rereads the session to return its current challenge or issue a fresh one.
+
+`RegistrationPath` and `RefreshPath` default to `/dbsc/register` and `/dbsc/refresh`. Mount the handlers on the configured paths. The registration path must be covered by `CookiePath`, because registration needs the initial cookie. The wrapper checks this when it initializes the cookie configuration and reports invalid settings when starting a session. The cookie and the DBSC session instruction use the same SameSite and path settings.
+
 ## Upgrading existing integrations
 
 Use `GetSession` on protected requests to check the cookie's origin and deadline. `Store.Get` looks up the underlying session by DBSC identifier. The wrappers require TLS at the application connection and issue host-only Secure cookies.
@@ -32,6 +36,8 @@ Use `GetSession` on protected requests to check the cookie's origin and deadline
 Existing sessions require a new sign-in. SQLite adds the cookie and challenge deadline fields when opening an existing database. Custom stores must implement `UpdateIfChallenge` as an atomic comparison and update. Ordinary `Update` calls must also compare the stored challenge with the challenge in the supplied session. Both update operations must reject changes to the session owner.
 
 The built-in stores return `session.ErrSessionAlreadyExists` when `Create` is given an ID already in use. Registration rejects private JWK parameters and stores only the public key fields it needs for verification. A verified refresh also reduces older stored JWKs to those public fields.
+
+Redis uses a single atomic write for a session, its user membership, and its expiry metadata. Redis 6.2 or newer is required for absolute expiry. Standalone and Sentinel keep the existing key names. For Redis Cluster, set `WithPrefix("{dbsc}")` or another prefix with a nonempty hash tag so that a namespace shares one slot. An existing untagged Cluster namespace needs migration to a tagged namespace before writes with this version.
 
 When upgrading a Redis namespace from an older store, call `store.RebuildUserIndex(ctx)` before relying on user-wide session revocation. It scans the configured namespace, rebuilds memberships from live session records, and removes stale entries. You can rerun it after an interruption. New finite sessions queue index cleanup. The store processes a bounded batch after successful creation, and applications with idle periods can call `store.PruneExpiredIndexes(ctx)` from a maintenance loop to clean up during those periods.
 

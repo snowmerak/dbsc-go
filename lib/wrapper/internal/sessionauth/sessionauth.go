@@ -82,17 +82,50 @@ func Get(ctx context.Context, store session.Store, origin, cookie string) (*sess
 		return nil, err
 	}
 	digest := sha256.Sum256([]byte(cookie))
-	if sess.Cookie == nil || sess.Cookie.Origin != origin || !time.Now().Before(sess.Cookie.ExpiresAt) ||
+	if sessionExpired(sess) || sess.Cookie == nil || sess.Cookie.Origin != origin || !time.Now().Before(sess.Cookie.ExpiresAt) ||
 		subtle.ConstantTimeCompare(digest[:], sess.Cookie.Digest[:]) != 1 {
 		return nil, session.ErrSessionNotFound
 	}
 	return sess, nil
 }
 
+// Refresh loads a bound session and resolves a concurrent challenge write with
+// the latest challenge. A losing request never reuses its submitted proof.
+func Refresh(ctx context.Context, store session.Store, id, origin, proof string, ttls Lifetimes) (*session.Session, string, error) {
+	current, err := store.Get(ctx, id)
+	if err != nil {
+		return nil, "", err
+	}
+	if !current.IsBound() {
+		return nil, "", session.ErrSessionNotFound
+	}
+	updated, cookie, err := VerifyAndRotate(ctx, store, current, origin, proof, ttls)
+	if !errors.Is(err, session.ErrChallengeChanged) {
+		return updated, cookie, err
+	}
+
+	current, err = store.Get(ctx, id)
+	if err != nil {
+		return nil, "", err
+	}
+	if !current.IsBound() || sessionExpired(current) || current.Cookie == nil || current.Cookie.Origin != origin {
+		return nil, "", session.ErrSessionNotFound
+	}
+	now := time.Now()
+	if now.Before(current.ChallengeExpiresAt) {
+		return current, "", ErrInvalidProof
+	}
+	return refreshChallenge(ctx, store, current, now, ttls.Challenge)
+}
+
+func sessionExpired(sess *session.Session) bool {
+	return sess.ExpiresAt != nil && !time.Now().Before(*sess.ExpiresAt)
+}
+
 // VerifyAndRotate binds or refreshes a same-origin session and consumes its challenge.
 // For an invalid refresh proof it returns the session with the challenge to send in a 403.
 func VerifyAndRotate(ctx context.Context, store session.Store, current *session.Session, origin, token string, ttls Lifetimes) (*session.Session, string, error) {
-	if current.Cookie == nil || current.Cookie.Origin != origin {
+	if sessionExpired(current) || current.Cookie == nil || current.Cookie.Origin != origin {
 		return nil, "", session.ErrSessionNotFound
 	}
 

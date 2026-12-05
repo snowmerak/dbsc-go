@@ -87,7 +87,7 @@ type Store interface {
 	// Returns ErrSessionNotFound if the session does not exist or has expired.
 	Get(ctx context.Context, sessionID string) (*Session, error)
 
-	// GetByUserID retrieves all sessions belonging to a user.
+	// GetByUserID retrieves all live sessions belonging to a user.
 	GetByUserID(ctx context.Context, userID string) ([]*Session, error)
 
 	// Update replaces an unexpired session only if the stored challenge still

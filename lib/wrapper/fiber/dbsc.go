@@ -14,46 +14,49 @@ import (
 
 // Config represents the DBSC Manager configuration.
 type Config struct {
-	Store        session.Store
-	CookieName   string
-	CookiePath   string
-	CookieDomain string                                    // Deprecated: DBSC cookies are host-only.
-	Secure       bool                                      // Deprecated: DBSC cookies always use Secure.
-	SameSite     string                                    // "Lax", "Strict", "None"
-	CookieTTL    time.Duration                             // Time-to-live for each issued cookie
-	ChallengeTTL time.Duration                             // Lifetime of a server-issued challenge.
-	SessionTTL   time.Duration                             // Time-to-live for the server session. 0 = Infinite.
-	Logger       *slog.Logger                              // Optional
-	OnEvent      func(typ, user, sessionID, detail string) // Optional asynchronous registration and refresh callback
+	Store            session.Store
+	CookieName       string
+	CookiePath       string
+	RegistrationPath string                                    // Defaults to /dbsc/register.
+	RefreshPath      string                                    // Defaults to /dbsc/refresh.
+	CookieDomain     string                                    // Deprecated: DBSC cookies are host-only.
+	Secure           bool                                      // Deprecated: DBSC cookies always use Secure.
+	SameSite         string                                    // "Lax", "Strict", "None", or "Disabled".
+	CookieTTL        time.Duration                             // Time-to-live for each issued cookie
+	ChallengeTTL     time.Duration                             // Lifetime of a server-issued challenge.
+	SessionTTL       time.Duration                             // Time-to-live for the server session. 0 = Infinite.
+	Logger           *slog.Logger                              // Optional
+	OnEvent          func(typ, user, sessionID, detail string) // Optional asynchronous registration and refresh callback
 }
 
 // Manager is the fully autonomous DBSC handler.
 type Manager struct {
 	cfg       Config
+	cookies   sessionauth.CookieSettings
+	configErr error
 	lifetimes sessionauth.Lifetimes
 	events    *sessionauth.EventDispatcher
 }
 
 // New creates a new DBSC Manager.
 func New(cfg Config) *Manager {
-	if cfg.CookieName == "" {
-		cfg.CookieName = "session_id"
-	}
 	if cfg.CookieTTL <= 0 {
-		cfg.CookieTTL = 1 * time.Hour
-	}
-	if cfg.CookiePath == "" {
-		cfg.CookiePath = "/"
-	}
-	if cfg.SameSite == "" {
-		cfg.SameSite = "Lax"
+		cfg.CookieTTL = time.Hour
 	}
 	if cfg.ChallengeTTL <= 0 {
 		cfg.ChallengeTTL = sessionauth.DefaultChallengeTTL
 	}
+	sameSite, sameSiteErr := sessionauth.ParseSameSite(cfg.SameSite)
+	cookies, configErr := (sessionauth.CookieSettings{
+		Name: cfg.CookieName, Path: cfg.CookiePath, RegistrationPath: cfg.RegistrationPath,
+		RefreshPath: cfg.RefreshPath, SameSite: sameSite,
+	}).WithDefaults()
+	configErr = errors.Join(sameSiteErr, configErr)
 	return &Manager{
-		cfg:    cfg,
-		events: sessionauth.NewEventDispatcher(cfg.OnEvent, cfg.Logger),
+		cfg:       cfg,
+		cookies:   cookies,
+		configErr: configErr,
+		events:    sessionauth.NewEventDispatcher(cfg.OnEvent, cfg.Logger),
 		lifetimes: sessionauth.Lifetimes{
 			Cookie: cfg.CookieTTL, Session: cfg.SessionTTL, Challenge: cfg.ChallengeTTL,
 		},
@@ -62,6 +65,9 @@ func New(cfg Config) *Manager {
 
 // InitiateSession creates an initial session, saves it, and injects the cookie & DBSC registration header.
 func (m *Manager) InitiateSession(c fiber.Ctx, userID string) (*session.Session, error) {
+	if m.configErr != nil {
+		return nil, m.configErr
+	}
 	origin, err := sessionauth.RequestOrigin(c.RequestCtx().IsTLS(), string(c.Request().Header.Host()), c.Get("Origin"))
 	if err != nil {
 		return nil, err
@@ -70,12 +76,12 @@ func (m *Manager) InitiateSession(c fiber.Ctx, userID string) (*session.Session,
 	if err != nil {
 		return nil, fmt.Errorf("create session: %w", err)
 	}
-	m.setCookie(c, cookie)
+	c.Response().Header.Add("Set-Cookie", m.cookies.Header(cookie, m.cfg.CookieTTL))
 
 	// Send Secure-Session-Registration header.
 	reg := &protocol.Registration{
 		Algorithms: []protocol.Algorithm{protocol.AlgorithmES256, protocol.AlgorithmRS256},
-		Path:       "/dbsc/register",
+		Path:       m.cookies.RegistrationPath,
 		Challenge:  sess.Challenge,
 	}
 	SetRegistration(c, reg)
@@ -89,19 +95,25 @@ func (m *Manager) InitiateSession(c fiber.Ctx, userID string) (*session.Session,
 
 // GetSession authenticates a request using the current, unexpired session cookie.
 func (m *Manager) GetSession(c fiber.Ctx) (*session.Session, error) {
+	if m.configErr != nil {
+		return nil, m.configErr
+	}
 	origin, err := sessionauth.RequestOrigin(c.RequestCtx().IsTLS(), string(c.Request().Header.Host()), c.Get("Origin"))
 	if err != nil {
 		return nil, err
 	}
-	return sessionauth.Get(c.Context(), m.cfg.Store, origin, c.Cookies(m.cfg.CookieName))
+	return sessionauth.Get(c.Context(), m.cfg.Store, origin, c.Cookies(m.cookies.Name))
 }
 
 // RegisterHandler returns a fiber.Handler that automatically handles DBSC registration.
 func (m *Manager) RegisterHandler() fiber.Handler {
 	return func(c fiber.Ctx) error {
 		sess, err := m.GetSession(c)
-		if err != nil {
+		switch {
+		case errors.Is(err, session.ErrSessionNotFound), errors.Is(err, sessionauth.ErrInvalidOrigin):
 			return fiber.NewError(fiber.StatusUnauthorized, "invalid session")
+		case err != nil:
+			return fiber.NewError(fiber.StatusServiceUnavailable, "session store unavailable")
 		}
 
 		if sess.State != session.StateActive {
@@ -127,8 +139,8 @@ func (m *Manager) RegisterHandler() fiber.Handler {
 		}
 		m.events.Notify("REGISTER", sess.UserID, sess.ID, "alg="+sess.Algorithm)
 
-		instruction := m.makeInstruction(sess)
-		m.setCookie(c, cookie)
+		instruction := m.cookies.Instruction(sess)
+		c.Response().Header.Add("Set-Cookie", m.cookies.Header(cookie, m.cfg.CookieTTL))
 
 		return c.JSON(instruction)
 	}
@@ -137,6 +149,9 @@ func (m *Manager) RegisterHandler() fiber.Handler {
 // RefreshHandler returns a fiber.Handler that automatically handles DBSC refreshes.
 func (m *Manager) RefreshHandler() fiber.Handler {
 	return func(c fiber.Ctx) error {
+		if m.configErr != nil {
+			return fiber.NewError(fiber.StatusServiceUnavailable, "DBSC configuration unavailable")
+		}
 		origin, err := sessionauth.RequestOrigin(c.RequestCtx().IsTLS(), string(c.Request().Header.Host()), c.Get("Origin"))
 		if err != nil {
 			return fiber.NewError(fiber.StatusForbidden, err.Error())
@@ -145,29 +160,17 @@ func (m *Manager) RefreshHandler() fiber.Handler {
 		if id == "" {
 			return fiber.NewError(fiber.StatusBadRequest, "missing or invalid session identifier")
 		}
-		sess, err := m.cfg.Store.Get(c.Context(), id)
-		if err != nil {
-			return fiber.NewError(fiber.StatusUnauthorized, "invalid session")
-		}
-
-		if sess.State != session.StateBound {
-			return fiber.NewError(fiber.StatusBadRequest, "session is not bound")
-		}
-
-		updated, cookie, err := sessionauth.VerifyAndRotate(c.Context(), m.cfg.Store, sess, origin,
+		sess, cookie, err := sessionauth.Refresh(c.Context(), m.cfg.Store, id, origin,
 			protocol.DecodeRequestHeader(c.Get("Secure-Session-Response")), m.lifetimes)
 		switch {
 		case errors.Is(err, sessionauth.ErrInvalidProof):
-			SetChallenge(c, &protocol.Challenge{Value: updated.Challenge, SessionID: updated.ID})
+			SetChallenge(c, &protocol.Challenge{Value: sess.Challenge, SessionID: sess.ID})
 			return c.Status(fiber.StatusForbidden).SendString("Secure-Session-Challenge issued")
-		case errors.Is(err, session.ErrChallengeChanged):
-			return fiber.NewError(fiber.StatusConflict, "session challenge changed")
 		case errors.Is(err, session.ErrSessionNotFound):
 			return fiber.NewError(fiber.StatusUnauthorized, "invalid session")
 		case err != nil:
-			return fiber.NewError(fiber.StatusInternalServerError, "failed to renew session")
+			return fiber.NewError(fiber.StatusServiceUnavailable, "session renewal temporarily unavailable")
 		}
-		sess = updated
 
 		if m.cfg.Logger != nil {
 			m.cfg.Logger.Info("DBSC Session Refreshed", "user", sess.UserID, "session", sess.ID)
@@ -176,36 +179,11 @@ func (m *Manager) RefreshHandler() fiber.Handler {
 			m.events.Notify("REFRESH", sess.UserID, sess.ID, "session extended")
 		}
 
-		instruction := m.makeInstruction(sess)
-		m.setCookie(c, cookie)
+		instruction := m.cookies.Instruction(sess)
+		c.Response().Header.Add("Set-Cookie", m.cookies.Header(cookie, m.cfg.CookieTTL))
 
 		return c.JSON(instruction)
 	}
-}
-
-// makeInstruction creates the instruction JSON for the browser.
-func (m *Manager) makeInstruction(sess *session.Session) *protocol.SessionInstruction {
-	return &protocol.SessionInstruction{
-		SessionIdentifier: sess.ID,
-		RefreshURL:        "/dbsc/refresh",
-		Scope:             &protocol.SessionScope{Origin: sess.Cookie.Origin, IncludeSite: false},
-		Credentials: []protocol.SessionCredential{
-			{Type: "cookie", Name: m.cfg.CookieName, Attributes: fmt.Sprintf("Path=%s; Secure; HttpOnly; SameSite=%s", m.cfg.CookiePath, m.cfg.SameSite)},
-		},
-	}
-}
-
-// setCookie injects the Set-Cookie header into the response.
-func (m *Manager) setCookie(c fiber.Ctx, value string) {
-	c.Cookie(&fiber.Cookie{
-		Name:     m.cfg.CookieName,
-		Value:    value,
-		Path:     m.cfg.CookiePath,
-		Secure:   true,
-		HTTPOnly: true,
-		SameSite: m.cfg.SameSite,
-		MaxAge:   sessionauth.CookieMaxAge(m.cfg.CookieTTL),
-	})
 }
 
 // --- Header Helpers ---

@@ -84,3 +84,30 @@ func TestRS256Proof(t *testing.T) {
 		t.Fatal("valid signature accepted over different signed bytes")
 	}
 }
+
+func TestDecodeStructuredProofParameters(t *testing.T) {
+	for _, value := range []string{
+		"header.payload.signature",
+		`"header.payload.signature"`,
+		`"header.payload.signature";extra=token;version=1`,
+	} {
+		if got := DecodeRequestHeader(value); got != "header.payload.signature" {
+			t.Fatalf("DecodeRequestHeader(%q) = %q", value, got)
+		}
+	}
+	if got := DecodeRequestHeader(`"header.payload.signature";extra=`); got != "" {
+		t.Fatalf("malformed structured field decoded to %q", got)
+	}
+}
+
+func TestVerificationClaimsRejectCriticalExtensions(t *testing.T) {
+	for _, metadata := range []string{
+		`"crit":["extension"],"extension":true`,
+		`"b64":false`,
+	} {
+		header := []byte(`{"alg":"ES256","typ":"dbsc+jwt",` + metadata + `}`)
+		if err := decodeVerificationClaims(header, []byte(`{"jti":"example"}`), &ProofHeader{}, &ProofPayload{}); err == nil {
+			t.Fatal("unsupported JWS metadata was accepted")
+		}
+	}
+}

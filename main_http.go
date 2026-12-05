@@ -46,10 +46,12 @@ func runHTTPServer() {
 
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		json.NewEncoder(w).Encode(map[string]string{
+		if err := json.NewEncoder(w).Encode(map[string]string{
 			"message":    "login successful",
 			"session_id": sess.ID,
-		})
+		}); err != nil {
+			logger.Debug("failed to write login response", "error", err)
+		}
 	})
 
 	// --- DBSC Endpoints ---
@@ -66,20 +68,24 @@ func runHTTPServer() {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{
+		if err := json.NewEncoder(w).Encode(map[string]any{
 			"events": events,
 			"total":  next,
-		})
+		}); err != nil {
+			logger.Debug("failed to write events response", "error", err)
+		}
 	})
 
 	// --- Status API ---
 	mux.HandleFunc("GET /api/status", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]string{
+		if err := json.NewEncoder(w).Encode(map[string]string{
 			"service": "dbsc-go",
 			"mode":    "net/http",
 			"status":  "running",
-		})
+		}); err != nil {
+			logger.Debug("failed to write status response", "error", err)
+		}
 	})
 
 	// --- Protected resource ---
@@ -91,10 +97,12 @@ func runHTTPServer() {
 		}
 
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]string{
+		if err := json.NewEncoder(w).Encode(map[string]string{
 			"user": sess.UserID,
 			"time": time.Now().Format("15:04:05"),
-		})
+		}); err != nil {
+			logger.Debug("failed to write protected response", "error", err)
+		}
 	})
 
 	// --- Serve static files (test UI) ---
