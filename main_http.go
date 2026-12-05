@@ -87,12 +87,7 @@ func runHTTPServer() {
 
 	// --- Protected resource ---
 	mux.HandleFunc("GET /api/me", func(w http.ResponseWriter, r *http.Request) {
-		cookie, err := r.Cookie("session_id")
-		if err != nil || cookie.Value == "" {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
-		}
-		sess, err := store.Get(r.Context(), cookie.Value)
+		sess, err := dbscManager.GetSession(r)
 		if err != nil {
 			http.Error(w, "invalid session", http.StatusUnauthorized)
 			return

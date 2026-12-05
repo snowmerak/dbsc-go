@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/redis/rueidis"
@@ -169,6 +170,46 @@ func (s *Store) Update(ctx context.Context, sess *session.Session) error {
 	}
 
 	return nil
+}
+
+var updateIfChallenge = rueidis.NewLuaScript(`
+local current = redis.call("GET", KEYS[1])
+if not current then
+	return 0
+end
+if cjson.decode(current).challenge ~= ARGV[1] then
+	return -1
+end
+redis.call("SET", KEYS[1], ARGV[2])
+if ARGV[3] ~= "" then
+	redis.call("PEXPIREAT", KEYS[1], ARGV[3])
+end
+return 1
+`)
+
+// UpdateIfChallenge atomically verifies and replaces the current challenge.
+func (s *Store) UpdateIfChallenge(ctx context.Context, expected string, sess *session.Session) error {
+	data, err := json.Marshal(sess)
+	if err != nil {
+		return fmt.Errorf("redis session update: marshal: %w", err)
+	}
+	var expiresAt string
+	if sess.ExpiresAt != nil {
+		expiresAt = strconv.FormatInt(sess.ExpiresAt.UnixMilli(), 10)
+	}
+	result, err := updateIfChallenge.Exec(ctx, s.client, []string{s.sessionKey(sess.ID)},
+		[]string{expected, string(data), expiresAt}).AsInt64()
+	if err != nil {
+		return fmt.Errorf("redis session update: %w", err)
+	}
+	switch result {
+	case 1:
+		return nil
+	case 0:
+		return session.ErrSessionNotFound
+	default:
+		return session.ErrChallengeChanged
+	}
 }
 
 // Delete removes a session by ID from Redis.

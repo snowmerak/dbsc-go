@@ -77,11 +77,7 @@ func runFiberServer() {
 
 	// --- Protected resource ---
 	app.Get("/api/me", func(c fiber.Ctx) error {
-		sessionID := c.Cookies("session_id")
-		if sessionID == "" {
-			return fiber.NewError(fiber.StatusUnauthorized, "missing session cookie")
-		}
-		sess, err := store.Get(c.Context(), sessionID)
+		sess, err := dbscManager.GetSession(c)
 		if err != nil {
 			return fiber.NewError(fiber.StatusUnauthorized, "invalid session")
 		}

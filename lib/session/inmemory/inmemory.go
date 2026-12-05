@@ -2,6 +2,7 @@ package inmemory
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"time"
 
@@ -20,7 +21,7 @@ func New() *Store {
 
 // Create persists a new session in memory.
 func (s *Store) Create(_ context.Context, sess *session.Session) error {
-	s.sessions.Store(sess.ID, sess)
+	s.sessions.Store(sess.ID, clone(sess))
 	return nil
 }
 
@@ -33,12 +34,12 @@ func (s *Store) Get(_ context.Context, sessionID string) (*session.Session, erro
 	}
 
 	sess := raw.(*session.Session)
-	if sess.ExpiresAt != nil && time.Now().After(*sess.ExpiresAt) {
-		s.sessions.Delete(sessionID)
+	if sess.ExpiresAt != nil && !time.Now().Before(*sess.ExpiresAt) {
+		s.sessions.CompareAndDelete(sessionID, sess)
 		return nil, session.ErrSessionNotFound
 	}
 
-	return sess, nil
+	return clone(sess), nil
 }
 
 // GetByUserID retrieves all non-expired sessions belonging to a user.
@@ -51,11 +52,11 @@ func (s *Store) GetByUserID(_ context.Context, userID string) ([]*session.Sessio
 		if sess.UserID != userID {
 			return true
 		}
-		if sess.ExpiresAt != nil && now.After(*sess.ExpiresAt) {
-			s.sessions.Delete(sess.ID)
+		if sess.ExpiresAt != nil && !now.Before(*sess.ExpiresAt) {
+			s.sessions.CompareAndDelete(sess.ID, sess)
 			return true
 		}
-		result = append(result, sess)
+		result = append(result, clone(sess))
 		return true
 	})
 
@@ -64,11 +65,46 @@ func (s *Store) GetByUserID(_ context.Context, userID string) ([]*session.Sessio
 
 // Update replaces an existing session in memory.
 func (s *Store) Update(_ context.Context, sess *session.Session) error {
-	if _, ok := s.sessions.Load(sess.ID); !ok {
-		return session.ErrSessionNotFound
+	return s.update(sess, nil)
+}
+
+// UpdateIfChallenge atomically verifies and replaces the current challenge.
+func (s *Store) UpdateIfChallenge(_ context.Context, expected string, sess *session.Session) error {
+	return s.update(sess, &expected)
+}
+
+func (s *Store) update(next *session.Session, expected *string) error {
+	for {
+		raw, ok := s.sessions.Load(next.ID)
+		if !ok {
+			return session.ErrSessionNotFound
+		}
+		current := raw.(*session.Session)
+		if current.ExpiresAt != nil && !time.Now().Before(*current.ExpiresAt) {
+			return session.ErrSessionNotFound
+		}
+		if expected != nil && current.Challenge != *expected {
+			return session.ErrChallengeChanged
+		}
+		if s.sessions.CompareAndSwap(next.ID, current, clone(next)) {
+			return nil
+		}
 	}
-	s.sessions.Store(sess.ID, sess)
-	return nil
+}
+
+// Store entries are immutable snapshots shared by concurrent readers.
+func clone(sess *session.Session) *session.Session {
+	copy := *sess
+	copy.PublicKey = slices.Clone(sess.PublicKey)
+	if sess.Cookie != nil {
+		cookie := *sess.Cookie
+		copy.Cookie = &cookie
+	}
+	if sess.ExpiresAt != nil {
+		expiresAt := *sess.ExpiresAt
+		copy.ExpiresAt = &expiresAt
+	}
+	return &copy
 }
 
 // Delete removes a session by ID.

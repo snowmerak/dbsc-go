@@ -12,6 +12,15 @@ import (
 // ErrSessionNotFound is returned when a session is not found in the store.
 var ErrSessionNotFound = errors.New("session: not found")
 
+// ErrChallengeChanged is returned when a DBSC challenge was already replaced.
+var ErrChallengeChanged = errors.New("session: challenge changed")
+
+// CookieCredential records the fingerprint and server-side deadline of the active cookie.
+type CookieCredential struct {
+	Digest    [32]byte  `json:"digest"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
 // State represents the current state of a session.
 type State string
 
@@ -38,11 +47,14 @@ type Session struct {
 	// Nil for plain login sessions; populated after DBSC registration.
 	PublicKey json.RawMessage `json:"public_key,omitempty"`
 
-	// Algorithm is the signing algorithm used for DBSC proof (ES256, RS256, none).
+	// Algorithm is the signing algorithm used for DBSC proof (ES256 or RS256).
 	Algorithm string `json:"algorithm,omitempty"`
 
 	// Challenge is the current challenge value for the next DBSC refresh.
 	Challenge string `json:"challenge,omitempty"`
+
+	// Cookie is the current authentication credential. Nil for legacy sessions.
+	Cookie *CookieCredential `json:"cookie,omitempty"`
 
 	// ExpiresAt is the session expiry time. Nil means no expiration.
 	ExpiresAt *time.Time `json:"expires_at,omitempty"`
@@ -70,6 +82,10 @@ type Store interface {
 
 	// Update updates an existing session.
 	Update(ctx context.Context, session *Session) error
+
+	// UpdateIfChallenge replaces an unexpired session atomically if its challenge
+	// matches expected. Return ErrChallengeChanged on a mismatch.
+	UpdateIfChallenge(ctx context.Context, expected string, session *Session) error
 
 	// Delete removes a session by its ID.
 	Delete(ctx context.Context, sessionID string) error

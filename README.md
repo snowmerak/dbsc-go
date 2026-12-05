@@ -2,13 +2,13 @@
 
 An experimental Go implementation of the Device Bound Session Credentials (DBSC) protocol for securing web sessions against cookie theft.
 
-DBSC binds user web sessions to their specific device using a secure hardware enclave (e.g., TPM). Even if an attacker steals the session cookie, they cannot use it without possessing the non-exportable private key stored on the user's authentic device.
+DBSC binds user web sessions to their specific device using a secure hardware enclave (e.g., TPM). A copied cookie works until its server-side deadline or until the device rotates it. Refresh requires proof that the device holds the registered private key.
 
 ## Features
 
 - **Autonomous DBSC Managers**: High-level wrappers for `net/http` and `gofiber/fiber/v3` that abstract the complex DBSC state machine away from your business logic.
-- **Spec Compliant**: Implements the latest W3C working drafts for DBSC handshake flows. 
-- **Decoupled TTLs**: Support for short-lived browser cookies (`CookieTTL`) combined with long-lived backend sessions (`SessionTTL`), perfectly leveraging the DBSC background refresh scheduler.
+- **Signed Proofs**: Verifies ES256 and RS256 proofs during registration and refresh.
+- **Decoupled TTLs**: Each cookie expires on the server after `CookieTTL`. `SessionTTL` controls how long the underlying session can be refreshed.
 - **Event Hooks**: Observe session lifecycle events (Login, Register, Refresh, Terminate) through asynchronous callbacks to integrate with your application's logging or metrics.
 
 ## Supported Frameworks
@@ -29,10 +29,16 @@ DBSC binds user web sessions to their specific device using a secure hardware en
    - Once verified, the Manager associates the public key with the active session (State Bound), and returns the DBSC `SessionInstruction` JSON telling the browser how to maintain the session.
 
 3. **Background Refresh**
-   Before the short-lived cookie expires, the browser silently sends a request to `/dbsc/refresh`.
+   When the short-lived cookie is about to expire or is already expired, the browser silently sends a request to `/dbsc/refresh`.
    - To save bandwidth, the browser initially sends an optimistic fetch (no proof).
-   - Expectedly, the Manager rejects this with a `403 Forbidden` and a fresh `Secure-Session-Challenge` attached to the user's `SessionID`.
-   - The browser signs the challenge using its TPM and retries. The Manager validates the proof, generates a new short-lived cookie, and extends the session.
+   - Expectedly, the Manager rejects this with a `403 Forbidden` and the current `Secure-Session-Challenge` attached to the user's `SessionID`.
+   - The browser signs the challenge using its TPM and retries. The Manager verifies the proof with the registered key and consumes the challenge once. It replaces the current cookie while retaining the DBSC session identifier.
+
+## Upgrading existing integrations
+
+Use the wrapper's `GetSession` on each protected request. Cookie values are credentials with their own deadline, and `Store.Get` retrieves a session by its DBSC identifier.
+
+Existing sessions issued before cookie validation require users to sign in again. SQLite adds the cookie field when opening an existing database. Custom session stores must implement `UpdateIfChallenge` as an atomic comparison and update.
 
 ## Usage Example
 
@@ -48,11 +54,11 @@ import (
 
 	dbschttp "github.com/snowmerak/dbsc-go/lib/wrapper/http"
 	// Choose your memory or database store implementation
-	"github.com/snowmerak/dbsc-go/lib/session/memory" 
+	"github.com/snowmerak/dbsc-go/lib/session/inmemory"
 )
 
 func main() {
-	store := memory.New() // Note: Use a persistent store in production!
+	store := inmemory.New() // Note: Use a persistent store in production!
 	logger := slog.Default()
 
 	// 1. Configure the DBSC engine
@@ -60,7 +66,7 @@ func main() {
 		Store:      store,
 		CookieName: "session_id",
 		CookieTTL:  10 * time.Minute, // Short-lived bound cookie
-		SessionTTL: 0,                // 0 means infinite backend session (relies on refresh)
+		SessionTTL: 0,                // 0 leaves the underlying session without a TTL
 		Secure:     true,             // Always use HTTPS for DBSC
 		Logger:     logger,
 	})
@@ -89,7 +95,7 @@ func main() {
 
 	// 4. Verify DBSC status on protected routes
 	mux.HandleFunc("GET /protected", func(w http.ResponseWriter, r *http.Request) {
-		// GetSession automatically reads the cookie and fetches from the Store
+		// GetSession validates the current cookie and its server-side deadline
 		sess, err := dbscManager.GetSession(r)
 		if err != nil {
 			http.Error(w, "Unauthorized or session expired", http.StatusUnauthorized)
