@@ -5,9 +5,11 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -45,11 +47,15 @@ func TestSessionCredentials(t *testing.T) {
 			}
 			w.WriteHeader(http.StatusNoContent)
 		})
-		checkSessionCredentials(t, store, func(r *http.Request) (*http.Response, error) {
-			w := httptest.NewRecorder()
-			mux.ServeHTTP(w, r)
-			return w.Result(), nil
-		})
+		plain := httptest.NewRecorder()
+		mux.ServeHTTP(plain, httptest.NewRequest(http.MethodPost, "http://example.com/login", nil))
+		expectStatus(t, plain.Result(), http.StatusInternalServerError)
+		if len(plain.Result().Cookies()) != 0 {
+			t.Fatal("plain HTTP login issued a cookie")
+		}
+		server := httptest.NewTLSServer(mux)
+		t.Cleanup(server.Close)
+		checkSessionCredentials(t, store, server.URL, server.Client().Do)
 	})
 
 	t.Run("Fiber with SQLite store", func(t *testing.T) {
@@ -81,25 +87,48 @@ func TestSessionCredentials(t *testing.T) {
 			}
 			return c.SendStatus(http.StatusNoContent)
 		})
-		checkSessionCredentials(t, store, func(r *http.Request) (*http.Response, error) {
-			return app.Test(r, fiber.TestConfig{Timeout: 5 * time.Second})
+		reference := httptest.NewTLSServer(nil)
+		t.Cleanup(reference.Close)
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		tlsListener := tls.NewListener(listener, reference.TLS.Clone())
+		done := make(chan error, 1)
+		go func() {
+			done <- app.Listener(tlsListener, fiber.ListenConfig{DisableStartupMessage: true})
+		}()
+		t.Cleanup(func() {
+			if err := app.ShutdownWithTimeout(5 * time.Second); err != nil {
+				t.Error(err)
+			}
+			if err := <-done; err != nil {
+				t.Error(err)
+			}
 		})
+		checkSessionCredentials(t, store, "https://"+listener.Addr().String(), reference.Client().Do)
 	})
 }
 
-func checkSessionCredentials(t *testing.T, store session.Store, serve func(*http.Request) (*http.Response, error)) {
+func checkSessionCredentials(t *testing.T, store session.Store, origin string, serve func(*http.Request) (*http.Response, error)) {
 	t.Helper()
 
-	request := func(method, path, id, proof string, cookie *http.Cookie) *http.Response {
-		r := httptest.NewRequest(method, path, nil)
+	request := func(method, path, id, proof string, cookie *http.Cookie, modify ...func(*http.Request)) *http.Response {
+		r, err := http.NewRequestWithContext(t.Context(), method, origin+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if id != "" {
-			r.Header.Set("Sec-Secure-Session-Id", id)
+			r.Header.Set("Sec-Secure-Session-Id", (&protocol.SessionID{ID: id}).Serialize())
 		}
 		if proof != "" {
-			r.Header.Set("Secure-Session-Response", proof)
+			r.Header.Set("Secure-Session-Response", (&protocol.SessionResponse{JWT: proof}).Serialize())
 		}
 		if cookie != nil {
 			r.AddCookie(cookie)
+		}
+		for _, mutate := range modify {
+			mutate(r)
 		}
 		resp, err := serve(r)
 		if err != nil {
@@ -116,17 +145,27 @@ func checkSessionCredentials(t *testing.T, store session.Store, serve func(*http
 		return sess
 	}
 
-	login := request(http.MethodPost, "/login", "", "", nil)
-	initial := issuedCookie(t, login)
-	body, err := io.ReadAll(login.Body)
-	if err != nil {
-		t.Fatal(err)
+	login := func() (string, *http.Cookie) {
+		resp := request(http.MethodPost, "/login", "", "", nil)
+		cookie := issuedCookie(t, resp)
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := string(body)
+		active := load(id)
+		expected := (&protocol.Registration{
+			Algorithms: []protocol.Algorithm{protocol.AlgorithmES256, protocol.AlgorithmRS256},
+			Path:       "/dbsc/register", Challenge: active.Challenge,
+		}).Serialize()
+		if got := resp.Header.Get("Secure-Session-Registration"); got != expected {
+			t.Fatalf("registration header = %q, want %q", got, expected)
+		}
+		if cookie.Value == id || !cookie.Secure || cookie.Domain != "" {
+			t.Fatal("expected a distinct host-only Secure cookie")
+		}
+		return id, cookie
 	}
-	id := string(body)
-	if initial.Value == id {
-		t.Fatal("cookie is the DBSC session identifier")
-	}
-	expectStatus(t, request(http.MethodGet, "/me", "", "", initial), http.StatusNoContent)
 
 	device, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -136,6 +175,28 @@ func checkSessionCredentials(t *testing.T, store session.Store, serve func(*http
 	if err != nil {
 		t.Fatal(err)
 	}
+	expiredID, expiredCookie := login()
+	expired := load(expiredID)
+	expired.ChallengeExpiresAt = time.Now().Add(-time.Minute)
+	if err := store.Update(t.Context(), expired); err != nil {
+		t.Fatal(err)
+	}
+	staleRegistration := signProof(t, device, expired.Challenge, true)
+	rejected := request(http.MethodPost, "/dbsc/register", "", staleRegistration, expiredCookie)
+	expectStatus(t, rejected, http.StatusForbidden)
+	if len(rejected.Cookies()) != 0 || rejected.Header.Get("Secure-Session-Challenge") != "" {
+		t.Fatal("expired registration issued a credential or a refresh challenge")
+	}
+	if load(expiredID).IsBound() {
+		t.Fatal("expired registration bound the session")
+	}
+
+	id, initial := login()
+	expectStatus(t, request(http.MethodGet, "/me", "", "", initial), http.StatusNoContent)
+	expectStatus(t, request(http.MethodGet, "/me", "", "", initial, func(r *http.Request) {
+		r.Host = "other.example"
+	}), http.StatusUnauthorized)
+
 	active := load(id)
 	wrongChallenge := signProof(t, device, "different challenge", true)
 	expectStatus(t, request(http.MethodPost, "/dbsc/register", "", wrongChallenge, initial), http.StatusForbidden)
@@ -144,15 +205,41 @@ func checkSessionCredentials(t *testing.T, store session.Store, serve func(*http
 	boundCookie := issuedCookie(t, request(http.MethodPost, "/dbsc/register", "", registration, initial))
 	expectStatus(t, request(http.MethodGet, "/me", "", "", initial), http.StatusUnauthorized)
 
-	bound := load(id)
+	challenge := func(resp *http.Response) *session.Session {
+		expectStatus(t, resp, http.StatusForbidden)
+		sess := load(id)
+		expected := (&protocol.Challenge{Value: sess.Challenge, SessionID: id}).Serialize()
+		if got := resp.Header.Get("Secure-Session-Challenge"); got != expected ||
+			!time.Now().Before(sess.ChallengeExpiresAt) || len(resp.Cookies()) != 0 {
+			t.Fatalf("invalid refresh challenge response: %q", got)
+		}
+		return sess
+	}
+
+	expectStatus(t, request(http.MethodPost, "/dbsc/refresh?session_id="+id, "", "", boundCookie), http.StatusBadRequest)
+	expectStatus(t, request(http.MethodPost, "/dbsc/refresh", id, "", nil, func(r *http.Request) {
+		r.Header.Set("Origin", "https://other.example")
+	}), http.StatusForbidden)
+	expectStatus(t, request(http.MethodPost, "/dbsc/refresh", id, "", nil, func(r *http.Request) {
+		r.Host = "other.example"
+	}), http.StatusUnauthorized)
+
+	bound := challenge(request(http.MethodPost, "/dbsc/refresh", id, "", nil))
 	wrongKey := signProof(t, otherDevice, bound.Challenge, false)
-	expectStatus(t, request(http.MethodPost, "/dbsc/refresh", id, wrongKey, nil), http.StatusForbidden)
+	challenge(request(http.MethodPost, "/dbsc/refresh", id, wrongKey, nil))
 	expectStatus(t, request(http.MethodGet, "/me", "", "", boundCookie), http.StatusNoContent)
 
 	bound.Cookie.ExpiresAt = time.Now().Add(-time.Minute)
+	bound.ChallengeExpiresAt = time.Now().Add(-time.Minute)
 	if err := store.Update(t.Context(), bound); err != nil {
 		t.Fatal(err)
 	}
+	staleRefresh := signProof(t, device, bound.Challenge, false)
+	replacement := challenge(request(http.MethodPost, "/dbsc/refresh", id, staleRefresh, nil))
+	if replacement.Challenge == bound.Challenge {
+		t.Fatal("expired refresh challenge was reissued")
+	}
+	bound = replacement
 	if bound.ExpiresAt != nil {
 		t.Fatal("default session has a backend deadline")
 	}

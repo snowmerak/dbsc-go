@@ -21,7 +21,6 @@ func runFiberServer() {
 		CookieName: "session_id",
 		CookieTTL:  10 * time.Minute,
 		SessionTTL: 0,
-		Secure:     true,
 		Logger:     logger,
 		OnEvent:    addEvent,
 	})

@@ -54,22 +54,22 @@ func (r *Registration) Serialize() string {
 	sb.WriteString(")")
 
 	if r.Path != "" {
-		sb.WriteString(fmt.Sprintf(`;path="%s"`, r.Path))
+		sb.WriteString(";path=" + quoteHeaderString(r.Path))
 	}
 	if r.Challenge != "" {
-		sb.WriteString(fmt.Sprintf(`;challenge="%s"`, r.Challenge))
+		sb.WriteString(";challenge=" + quoteHeaderString(r.Challenge))
 	}
 	if r.Authorization != "" {
-		sb.WriteString(fmt.Sprintf(`;authorization="%s"`, r.Authorization))
+		sb.WriteString(";authorization=" + quoteHeaderString(r.Authorization))
 	}
 	if r.ProviderKey != "" {
-		sb.WriteString(fmt.Sprintf(`;provider_key="%s"`, r.ProviderKey))
+		sb.WriteString(";provider_key=" + quoteHeaderString(r.ProviderKey))
 	}
 	if r.ProviderSessionID != "" {
-		sb.WriteString(fmt.Sprintf(`;provider_session_id="%s"`, r.ProviderSessionID))
+		sb.WriteString(";provider_session_id=" + quoteHeaderString(r.ProviderSessionID))
 	}
 	if r.ProviderURL != "" {
-		sb.WriteString(fmt.Sprintf(`;provider_url="%s"`, r.ProviderURL))
+		sb.WriteString(";provider_url=" + quoteHeaderString(r.ProviderURL))
 	}
 
 	return sb.String()
@@ -98,11 +98,33 @@ func (c *Challenge) HeaderName() string {
 
 // Serialize serializes the Challenge into an RFC 9651 structured header value.
 func (c *Challenge) Serialize() string {
-	s := fmt.Sprintf(`"%s"`, c.Value)
-	if c.SessionID != "" {
-		s += fmt.Sprintf(`;id="%s"`, c.SessionID)
+	return quoteHeaderString(c.Value) + ";id=" + quoteHeaderString(c.SessionID)
+}
+
+func quoteHeaderString(value string) string {
+	escaped := strings.NewReplacer("\\", "\\\\", "\"", "\\\"").Replace(value)
+	return "\"" + escaped + "\""
+}
+
+// DecodeRequestHeader reads a proof or session ID from a structured string.
+// Chrome also sends these values unquoted. Both formats use the same alphabet.
+func DecodeRequestHeader(raw string) string {
+	value := strings.Trim(raw, " \t")
+	if strings.HasPrefix(value, "\"") {
+		if len(value) < 2 || !strings.HasSuffix(value, "\"") {
+			return ""
+		}
+		value = value[1 : len(value)-1]
 	}
-	return s
+	for _, ch := range value {
+		switch {
+		case '0' <= ch && ch <= '9', 'a' <= ch && ch <= 'z', 'A' <= ch && ch <= 'Z':
+		case ch == '-', ch == '_', ch == '.':
+		default:
+			return ""
+		}
+	}
+	return value
 }
 
 // --- Secure-Session-Response (Request Header, §9.3) ---
@@ -125,7 +147,7 @@ func (r *SessionResponse) HeaderName() string {
 
 // Serialize serializes the SessionResponse into an RFC 9651 structured header value.
 func (r *SessionResponse) Serialize() string {
-	return fmt.Sprintf(`"%s"`, r.JWT)
+	return quoteHeaderString(r.JWT)
 }
 
 // --- Sec-Secure-Session-Id (Request Header, §9.4) ---
@@ -148,7 +170,7 @@ func (s *SessionID) HeaderName() string {
 
 // Serialize serializes the SessionID into an RFC 9651 structured header value.
 func (s *SessionID) Serialize() string {
-	return fmt.Sprintf(`"%s"`, s.ID)
+	return quoteHeaderString(s.ID)
 }
 
 // --- Secure-Session-Skipped (Request Header, §9.5) ---

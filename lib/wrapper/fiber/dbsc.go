@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"strings"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
@@ -18,10 +17,11 @@ type Config struct {
 	Store        session.Store
 	CookieName   string
 	CookiePath   string
-	CookieDomain string
-	Secure       bool
+	CookieDomain string                                    // Deprecated: DBSC cookies are host-only.
+	Secure       bool                                      // Deprecated: DBSC cookies always use Secure.
 	SameSite     string                                    // "Lax", "Strict", "None"
 	CookieTTL    time.Duration                             // Time-to-live for each issued cookie
+	ChallengeTTL time.Duration                             // Lifetime of a server-issued challenge.
 	SessionTTL   time.Duration                             // Time-to-live for the server session. 0 = Infinite.
 	Logger       *slog.Logger                              // Optional
 	OnEvent      func(typ, user, sessionID, detail string) // Optional callback for UI events
@@ -29,7 +29,8 @@ type Config struct {
 
 // Manager is the fully autonomous DBSC handler.
 type Manager struct {
-	cfg Config
+	cfg       Config
+	lifetimes sessionauth.Lifetimes
 }
 
 // New creates a new DBSC Manager.
@@ -46,12 +47,24 @@ func New(cfg Config) *Manager {
 	if cfg.SameSite == "" {
 		cfg.SameSite = "Lax"
 	}
-	return &Manager{cfg: cfg}
+	if cfg.ChallengeTTL <= 0 {
+		cfg.ChallengeTTL = sessionauth.DefaultChallengeTTL
+	}
+	return &Manager{
+		cfg: cfg,
+		lifetimes: sessionauth.Lifetimes{
+			Cookie: cfg.CookieTTL, Session: cfg.SessionTTL, Challenge: cfg.ChallengeTTL,
+		},
+	}
 }
 
 // InitiateSession creates an initial session, saves it, and injects the cookie & DBSC registration header.
 func (m *Manager) InitiateSession(c fiber.Ctx, userID string) (*session.Session, error) {
-	sess, cookie, err := sessionauth.Start(c.Context(), m.cfg.Store, userID, m.cfg.CookieTTL, m.cfg.SessionTTL)
+	origin, err := sessionauth.RequestOrigin(c.RequestCtx().IsTLS(), string(c.Request().Header.Host()), c.Get("Origin"))
+	if err != nil {
+		return nil, err
+	}
+	sess, cookie, err := sessionauth.Start(c.Context(), m.cfg.Store, userID, origin, m.lifetimes)
 	if err != nil {
 		return nil, fmt.Errorf("create session: %w", err)
 	}
@@ -74,7 +87,11 @@ func (m *Manager) InitiateSession(c fiber.Ctx, userID string) (*session.Session,
 
 // GetSession authenticates a request using the current, unexpired session cookie.
 func (m *Manager) GetSession(c fiber.Ctx) (*session.Session, error) {
-	return sessionauth.Get(c.Context(), m.cfg.Store, c.Cookies(m.cfg.CookieName))
+	origin, err := sessionauth.RequestOrigin(c.RequestCtx().IsTLS(), string(c.Request().Header.Host()), c.Get("Origin"))
+	if err != nil {
+		return nil, err
+	}
+	return sessionauth.Get(c.Context(), m.cfg.Store, origin, c.Cookies(m.cfg.CookieName))
 }
 
 // RegisterHandler returns a fiber.Handler that automatically handles DBSC registration.
@@ -89,12 +106,11 @@ func (m *Manager) RegisterHandler() fiber.Handler {
 			return fiber.NewError(fiber.StatusBadRequest, "session is not in active state for registration")
 		}
 
-		updated, cookie, err := sessionauth.VerifyAndRotate(c.Context(), m.cfg.Store, sess,
-			trimQuotes(c.Get("Secure-Session-Response")), m.cfg.CookieTTL, m.cfg.SessionTTL)
+		updated, cookie, err := sessionauth.VerifyAndRotate(c.Context(), m.cfg.Store, sess, sess.Cookie.Origin,
+			protocol.DecodeRequestHeader(c.Get("Secure-Session-Response")), m.lifetimes)
 		switch {
 		case errors.Is(err, sessionauth.ErrInvalidProof):
-			SetChallenge(c, &protocol.Challenge{Value: sess.Challenge})
-			return c.Status(fiber.StatusForbidden).SendString("Secure-Session-Challenge issued")
+			return c.Status(fiber.StatusForbidden).SendString("invalid or expired registration proof")
 		case errors.Is(err, session.ErrChallengeChanged):
 			return fiber.NewError(fiber.StatusConflict, "session challenge changed")
 		case errors.Is(err, session.ErrSessionNotFound):
@@ -119,8 +135,6 @@ func (m *Manager) RegisterHandler() fiber.Handler {
 		}
 
 		instruction := m.makeInstruction(sess)
-		challenge := &protocol.Challenge{Value: sess.Challenge} // Pre-cache the next challenge without session ID
-		SetChallenge(c, challenge)
 		m.setCookie(c, cookie)
 
 		return c.JSON(instruction)
@@ -130,14 +144,15 @@ func (m *Manager) RegisterHandler() fiber.Handler {
 // RefreshHandler returns a fiber.Handler that automatically handles DBSC refreshes.
 func (m *Manager) RefreshHandler() fiber.Handler {
 	return func(c fiber.Ctx) error {
-		sessionID := ParseSessionID(c)
-		var sess *session.Session
-		var err error
-		if sessionID == "" {
-			sess, err = m.GetSession(c)
-		} else {
-			sess, err = m.cfg.Store.Get(c.Context(), sessionID)
+		origin, err := sessionauth.RequestOrigin(c.RequestCtx().IsTLS(), string(c.Request().Header.Host()), c.Get("Origin"))
+		if err != nil {
+			return fiber.NewError(fiber.StatusForbidden, err.Error())
 		}
+		id := ParseSessionID(c)
+		if id == "" {
+			return fiber.NewError(fiber.StatusBadRequest, "missing or invalid session identifier")
+		}
+		sess, err := m.cfg.Store.Get(c.Context(), id)
 		if err != nil {
 			return fiber.NewError(fiber.StatusUnauthorized, "invalid session")
 		}
@@ -146,11 +161,11 @@ func (m *Manager) RefreshHandler() fiber.Handler {
 			return fiber.NewError(fiber.StatusBadRequest, "session is not bound")
 		}
 
-		updated, cookie, err := sessionauth.VerifyAndRotate(c.Context(), m.cfg.Store, sess,
-			trimQuotes(c.Get("Secure-Session-Response")), m.cfg.CookieTTL, m.cfg.SessionTTL)
+		updated, cookie, err := sessionauth.VerifyAndRotate(c.Context(), m.cfg.Store, sess, origin,
+			protocol.DecodeRequestHeader(c.Get("Secure-Session-Response")), m.lifetimes)
 		switch {
 		case errors.Is(err, sessionauth.ErrInvalidProof):
-			SetChallenge(c, &protocol.Challenge{Value: sess.Challenge, SessionID: sess.ID})
+			SetChallenge(c, &protocol.Challenge{Value: updated.Challenge, SessionID: updated.ID})
 			return c.Status(fiber.StatusForbidden).SendString("Secure-Session-Challenge issued")
 		case errors.Is(err, session.ErrChallengeChanged):
 			return fiber.NewError(fiber.StatusConflict, "session challenge changed")
@@ -169,8 +184,6 @@ func (m *Manager) RefreshHandler() fiber.Handler {
 		}
 
 		instruction := m.makeInstruction(sess)
-		challenge := &protocol.Challenge{Value: sess.Challenge} // Pre-cache the next challenge without session ID
-		SetChallenge(c, challenge)
 		m.setCookie(c, cookie)
 
 		return c.JSON(instruction)
@@ -182,7 +195,7 @@ func (m *Manager) makeInstruction(sess *session.Session) *protocol.SessionInstru
 	return &protocol.SessionInstruction{
 		SessionIdentifier: sess.ID,
 		RefreshURL:        "/dbsc/refresh",
-		Scope:             &protocol.SessionScope{IncludeSite: false},
+		Scope:             &protocol.SessionScope{Origin: sess.Cookie.Origin, IncludeSite: false},
 		Credentials: []protocol.SessionCredential{
 			{Type: "cookie", Name: m.cfg.CookieName, Attributes: fmt.Sprintf("Path=%s; Secure; HttpOnly; SameSite=%s", m.cfg.CookiePath, m.cfg.SameSite)},
 		},
@@ -195,8 +208,7 @@ func (m *Manager) setCookie(c fiber.Ctx, value string) {
 		Name:     m.cfg.CookieName,
 		Value:    value,
 		Path:     m.cfg.CookiePath,
-		Domain:   m.cfg.CookieDomain,
-		Secure:   m.cfg.Secure,
+		Secure:   true,
 		HTTPOnly: true,
 		SameSite: m.cfg.SameSite,
 		MaxAge:   sessionauth.CookieMaxAge(m.cfg.CookieTTL),
@@ -218,24 +230,11 @@ func SetChallenge(c fiber.Ctx, ch *protocol.Challenge) {
 // ParseSessionResponse decodes the Secure-Session-Response request header without verification.
 func ParseSessionResponse(c fiber.Ctx) (*protocol.ProofJWT, string, error) {
 	raw := c.Get("Secure-Session-Response")
-	raw = trimQuotes(raw)
+	raw = protocol.DecodeRequestHeader(raw)
 	return protocol.DecodeProofJWT(raw)
 }
 
-// ParseSessionID parses the Sec-Secure-Session-Id request header.
+// ParseSessionID reads the DBSC identifier from the refresh request's structured header.
 func ParseSessionID(c fiber.Ctx) string {
-	id := trimQuotes(c.Get("Sec-Secure-Session-Id"))
-	if id == "" {
-		id = c.Query("session_id")
-	}
-	return id
-}
-
-// trimQuotes removes surrounding double quotes.
-func trimQuotes(s string) string {
-	s = strings.TrimSpace(s)
-	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
-		return s[1 : len(s)-1]
-	}
-	return s
+	return protocol.DecodeRequestHeader(c.Get("Sec-Secure-Session-Id"))
 }

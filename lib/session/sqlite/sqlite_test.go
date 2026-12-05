@@ -13,7 +13,7 @@ func TestOpenLegacyDatabase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	legacySchema := strings.Replace(createTableSQL, "cookie     TEXT,", "", 1)
+	legacySchema := strings.NewReplacer("cookie     TEXT,", "", "challenge_expires_at TEXT,", "").Replace(createTableSQL)
 	_, err = db.Exec(legacySchema + `
 		INSERT INTO sessions (id, user_id, state, challenge, created_at)
 		VALUES ('legacy-session', 'alice', 'bound', 'old challenge', '2026-03-07T00:00:00Z');

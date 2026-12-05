@@ -16,29 +16,20 @@ DBSC binds user web sessions to their specific device using a secure hardware en
 - Standard `net/http` (`lib/wrapper/http`)
 - Fiber v3 (`lib/wrapper/fiber`)
 
-## The DBSC Flow (How it works)
+## Same-origin HTTPS flow
 
-`dbsc-go` completely manages the three key phases of a DBSC session:
+1. After login, call `InitiateSession` over HTTPS. It sends a short-lived host-only Secure cookie and a `Secure-Session-Registration` header with a challenge.
+2. The browser signs that challenge and posts to `/dbsc/register`. The wrapper verifies the proof with the submitted public key, checks the challenge deadline, and returns same-origin session instructions. An expired registration challenge requires a fresh sign-in.
+3. The browser looks up the session by sending its `Sec-Secure-Session-Id` to `/dbsc/refresh`. The server responds to an unsigned request with `403 Forbidden` and `Secure-Session-Challenge: "challenge";id="session-id"`.
+4. The browser signs the refresh challenge and retries. The server checks its deadline and verifies the proof with the registered key. An atomic update consumes the challenge and rotates the cookie while retaining the DBSC session identifier.
 
-1. **Initiation (Login)**
-   When a user successfully authenticates (e.g., via password or OAuth), the server calls `InitiateSession()`, which responds with a `Secure-Session-Registration` header and a short-lived cookie. This triggers the browser to generate a new cryptographic keypair in its TPM.
-
-2. **Registration (Binding)**
-   The browser immediately reaches out to the `/dbsc/register` endpoint with a JWT proof signed by the newly created private key. 
-   - If the proof is missing or invalid, the Manager issues a `403 Forbidden` response along with a `Secure-Session-Challenge`.
-   - Once verified, the Manager associates the public key with the active session (State Bound), and returns the DBSC `SessionInstruction` JSON telling the browser how to maintain the session.
-
-3. **Background Refresh**
-   When the short-lived cookie is about to expire or is already expired, the browser silently sends a request to `/dbsc/refresh`.
-   - To save bandwidth, the browser initially sends an optimistic fetch (no proof).
-   - Expectedly, the Manager rejects this with a `403 Forbidden` and the current `Secure-Session-Challenge` attached to the user's `SessionID`.
-   - The browser signs the challenge using its TPM and retries. The Manager verifies the proof with the registered key and consumes the challenge once. It replaces the current cookie while retaining the DBSC session identifier.
+`ChallengeTTL` defaults to two minutes. The wrappers accept the W3C structured strings and Chrome's unquoted request values. [W3C server considerations](https://w3c.github.io/webappsec-dbsc/#server-considerations) · [Chrome implementation steps](https://developer.chrome.com/docs/web-platform/device-bound-session-credentials#implementation_steps)
 
 ## Upgrading existing integrations
 
-Use the wrapper's `GetSession` on each protected request. Cookie values are credentials with their own deadline, and `Store.Get` retrieves a session by its DBSC identifier.
+Use `GetSession` on protected requests to check the cookie's origin and deadline. `Store.Get` looks up the underlying session by DBSC identifier. The wrappers require TLS at the application connection and issue host-only Secure cookies.
 
-Existing sessions issued before cookie validation require users to sign in again. SQLite adds the cookie field when opening an existing database. Custom session stores must implement `UpdateIfChallenge` as an atomic comparison and update.
+Existing sessions require a new sign-in. SQLite adds the cookie and challenge deadline fields when opening an existing database. Custom stores must implement `UpdateIfChallenge` as an atomic comparison and update.
 
 ## Usage Example
 
@@ -67,7 +58,6 @@ func main() {
 		CookieName: "session_id",
 		CookieTTL:  10 * time.Minute, // Short-lived bound cookie
 		SessionTTL: 0,                // 0 leaves the underlying session without a TTL
-		Secure:     true,             // Always use HTTPS for DBSC
 		Logger:     logger,
 	})
 
@@ -173,25 +163,11 @@ go run . -mode http
 go run . -mode fiber
 ```
 
-## Browser Requirements (Chrome Flags)
+## Browser verification
 
-To test DBSC locally, you must enable the following flags in `chrome://flags` (Available on Mac, Windows, Linux, and ChromeOS):
+Use a current Chrome build with DBSC support and a certificate trusted for the example origin. DBSC is enabled by default on supported Windows devices. In a test build, Chrome's software-key flag can help exercise the protocol without a TPM. [Chrome on Windows](https://developer.chrome.com/blog/dbsc-windows-announcement)
 
-- **Device Bound Session Credentials with software keys** (`#enable-bound-session-credentials-software-keys-for-manual-testing`)
-  - Set to: **Enabled**
-  - *Note: Enables mock software-backed keys for testing without requiring actual TPM hardware.*
-  
-- **Device Bound Session Credentials (Standard)** (`#enable-standard-device-bound-session-credentials`)
-  - Set to: **Enabled - For developers**
-  
-- **Device Bound Session Credentials (Standard) Persistence** (`#enable-standard-device-bound-session-persistence`)
-  - Set to: **Enabled**
-  
-- **Device Bound Session Credentials (Standard) - Federated Registrations** (`#enable-standard-device-bound-session-credentials-federated-sessions`)
-  - Set to: **Enabled - For developers**
-  
-- **Device Bound Session Credentials (Standard) DevTools Debugging** (`#enable-standard-device-bound-session-devtools-debugging`)
-  - Set to: **Enabled**
+Sign in through the example, confirm a registration event, and wait for the short-lived cookie to expire. Request a protected route through Chrome and check for a refresh event followed by a successful response. For a short local run, set the example's `CookieTTL` to six seconds.
 
 ## References
 

@@ -17,6 +17,7 @@ var ErrChallengeChanged = errors.New("session: challenge changed")
 
 // CookieCredential records the fingerprint and server-side deadline of the active cookie.
 type CookieCredential struct {
+	Origin    string    `json:"origin"`
 	Digest    [32]byte  `json:"digest"`
 	ExpiresAt time.Time `json:"expires_at"`
 }
@@ -52,6 +53,9 @@ type Session struct {
 
 	// Challenge is the current challenge value for the next DBSC refresh.
 	Challenge string `json:"challenge,omitempty"`
+
+	// ChallengeExpiresAt is zero while the next challenge has yet to be issued.
+	ChallengeExpiresAt time.Time `json:"challenge_expires_at,omitzero"`
 
 	// Cookie is the current authentication credential. Nil for legacy sessions.
 	Cookie *CookieCredential `json:"cookie,omitempty"`

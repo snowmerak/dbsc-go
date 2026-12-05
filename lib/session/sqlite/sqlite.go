@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS sessions (
 	public_key TEXT,
 	algorithm  TEXT,
 	challenge  TEXT,
+	challenge_expires_at TEXT,
 	cookie     TEXT,
 	expires_at DATETIME,
 	created_at DATETIME NOT NULL
@@ -60,15 +61,17 @@ func migrate(db *sql.DB) error {
 	if _, err := tx.Exec(createTableSQL); err != nil {
 		return err
 	}
-	var hasCookie bool
-	if err := tx.QueryRow(`SELECT EXISTS (
-		SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'cookie'
-	)`).Scan(&hasCookie); err != nil {
-		return err
-	}
-	if !hasCookie {
-		if _, err := tx.Exec(`ALTER TABLE sessions ADD COLUMN cookie TEXT`); err != nil {
+	for _, column := range []string{"cookie", "challenge_expires_at"} {
+		var exists bool
+		if err := tx.QueryRow(`SELECT EXISTS (
+			SELECT 1 FROM pragma_table_info('sessions') WHERE name = ?
+		)`, column).Scan(&exists); err != nil {
 			return err
+		}
+		if !exists {
+			if _, err := tx.Exec(`ALTER TABLE sessions ADD COLUMN ` + column + ` TEXT`); err != nil {
+				return err
+			}
 		}
 	}
 	return tx.Commit()
@@ -94,10 +97,10 @@ func (s *Store) Create(ctx context.Context, sess *session.Session) error {
 	}
 
 	_, err = s.db.ExecContext(ctx,
-		`INSERT INTO sessions (id, user_id, state, public_key, algorithm, challenge, cookie, expires_at, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO sessions (id, user_id, state, public_key, algorithm, challenge, challenge_expires_at, cookie, expires_at, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		sess.ID, sess.UserID, string(sess.State),
-		publicKey, sess.Algorithm, sess.Challenge, string(cookie),
+		publicKey, sess.Algorithm, sess.Challenge, challengeDeadline(sess), string(cookie),
 		expiresAt, sess.CreatedAt.UTC().Format(time.RFC3339),
 	)
 	if err != nil {
@@ -109,7 +112,7 @@ func (s *Store) Create(ctx context.Context, sess *session.Session) error {
 // Get retrieves a session by ID.
 func (s *Store) Get(ctx context.Context, sessionID string) (*session.Session, error) {
 	row := s.db.QueryRowContext(ctx,
-		`SELECT id, user_id, state, public_key, algorithm, challenge, cookie, expires_at, created_at
+		`SELECT id, user_id, state, public_key, algorithm, challenge, challenge_expires_at, cookie, expires_at, created_at
 		 FROM sessions WHERE id = ?`, sessionID)
 
 	sess, err := scanSession(row)
@@ -131,7 +134,7 @@ func (s *Store) Get(ctx context.Context, sessionID string) (*session.Session, er
 // GetByUserID retrieves all non-expired sessions belonging to a user.
 func (s *Store) GetByUserID(ctx context.Context, userID string) ([]*session.Session, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, user_id, state, public_key, algorithm, challenge, cookie, expires_at, created_at
+		`SELECT id, user_id, state, public_key, algorithm, challenge, challenge_expires_at, cookie, expires_at, created_at
 		 FROM sessions WHERE user_id = ?`, userID)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite session getByUser: %w", err)
@@ -183,9 +186,9 @@ func (s *Store) update(ctx context.Context, sess *session.Session, expected *str
 		expiresAt = &value
 	}
 
-	query := `UPDATE sessions SET user_id=?, state=?, public_key=?, algorithm=?, challenge=?, cookie=?, expires_at=? WHERE id=?`
+	query := `UPDATE sessions SET user_id=?, state=?, public_key=?, algorithm=?, challenge=?, challenge_expires_at=?, cookie=?, expires_at=? WHERE id=?`
 	args := []any{sess.UserID, string(sess.State), nullableJSON(sess.PublicKey),
-		sess.Algorithm, sess.Challenge, string(cookie), expiresAt, sess.ID}
+		sess.Algorithm, sess.Challenge, challengeDeadline(sess), string(cookie), expiresAt, sess.ID}
 	if expected != nil {
 		query += ` AND challenge=? AND (expires_at IS NULL OR expires_at>?)`
 		args = append(args, *expected, time.Now().UTC().Format(time.RFC3339))
@@ -236,6 +239,14 @@ func (s *Store) DeleteByUserID(ctx context.Context, userID string) error {
 
 // --- Helpers ---
 
+func challengeDeadline(sess *session.Session) *string {
+	if sess.ChallengeExpiresAt.IsZero() {
+		return nil
+	}
+	deadline := sess.ChallengeExpiresAt.UTC().Format(time.RFC3339Nano)
+	return &deadline
+}
+
 func nullableJSON(data json.RawMessage) *string {
 	if len(data) == 0 {
 		return nil
@@ -251,19 +262,19 @@ type scannable interface {
 func scanSession(row scannable) (*session.Session, error) {
 	var sess session.Session
 	var state string
-	var publicKey, algorithm, challenge, cookie, expiresAt, createdAt *string
+	var publicKey, algorithm, challenge, challengeExpiresAt, cookie, expiresAt, createdAt *string
 
 	err := row.Scan(&sess.ID, &sess.UserID, &state,
-		&publicKey, &algorithm, &challenge, &cookie, &expiresAt, &createdAt)
+		&publicKey, &algorithm, &challenge, &challengeExpiresAt, &cookie, &expiresAt, &createdAt)
 	if err != nil {
 		return nil, err
 	}
 
-	return populateSession(&sess, state, publicKey, algorithm, challenge, cookie, expiresAt, createdAt)
+	return populateSession(&sess, state, publicKey, algorithm, challenge, challengeExpiresAt, cookie, expiresAt, createdAt)
 }
 
 func populateSession(sess *session.Session, state string,
-	publicKey, algorithm, challenge, cookie, expiresAt, createdAt *string) (*session.Session, error) {
+	publicKey, algorithm, challenge, challengeExpiresAt, cookie, expiresAt, createdAt *string) (*session.Session, error) {
 
 	sess.State = session.State(state)
 
@@ -281,6 +292,13 @@ func populateSession(sess *session.Session, state string,
 	}
 	if challenge != nil {
 		sess.Challenge = *challenge
+	}
+	if challengeExpiresAt != nil {
+		deadline, err := time.Parse(time.RFC3339Nano, *challengeExpiresAt)
+		if err != nil {
+			return nil, fmt.Errorf("parse challenge_expires_at: %w", err)
+		}
+		sess.ChallengeExpiresAt = deadline
 	}
 	if expiresAt != nil {
 		t, err := time.Parse(time.RFC3339, *expiresAt)
